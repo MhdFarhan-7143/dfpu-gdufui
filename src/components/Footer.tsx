@@ -1,4 +1,4 @@
-import {ArrowUp, Globe, Lock} from 'lucide-react';
+import {ArrowUp, Globe} from 'lucide-react';
 import {
   DEFAULT_SITE_FEATURES,
   SITE_INFO,
@@ -11,7 +11,6 @@ import {useLanguage} from '../i18n/LanguageContext';
 import {KhatamMedallion} from './IslamicPattern';
 
 export function Footer({
-  onOpenAdmin,
   publicNameOverride,
   publicEmailOverride,
   locationOverride,
@@ -22,8 +21,6 @@ export function Footer({
   customLinks = [],
   features = DEFAULT_SITE_FEATURES,
 }: {
-  onOpenAdmin?: () => void;
-  adminShortcutLabel?: string;
   publicNameOverride?: string;
   publicEmailOverride?: string;
   locationOverride?: string;
@@ -175,19 +172,6 @@ export function Footer({
                     <span>
                       {t.footer.changeLanguage} ({language.nativeName})
                     </span>
-                  </button>
-                </li>
-              )}
-              {onOpenAdmin && (
-                <li>
-                  <button
-                    type="button"
-                    onClick={onOpenAdmin}
-                    title="Open Admin Portal"
-                    className="inline-flex items-center gap-1.5 text-zinc-500 hover:text-accent transition-colors cursor-pointer"
-                  >
-                    <Lock className="w-3 h-3" />
-                    <span>{t.footer.adminPortal}</span>
                   </button>
                 </li>
               )}

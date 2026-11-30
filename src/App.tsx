@@ -370,8 +370,6 @@ function PortfolioShell() {
             </main>
 
             <Footer
-              onOpenAdmin={openPortal}
-              adminShortcutLabel={formatAdminShortcut(siteData.adminShortcut)}
               publicNameOverride={hasCustomCopy.publicName ? siteData.publicName : undefined}
               publicEmailOverride={siteData.publicEmail}
               locationOverride={hasCustomCopy.locationText ? siteData.locationText : undefined}

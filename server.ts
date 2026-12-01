@@ -10,7 +10,11 @@ const currentModulePath =
     ? path.resolve(fileURLToPath(import.meta.url))
     : '';
 const serverDir = currentModulePath ? path.dirname(currentModulePath) : process.cwd();
-const PORT = Number(process.env.PORT) || 3000;
+const rawPort = Number(process.env.PORT);
+const nginxPort = Number(process.env.NGINX_PORT);
+const defaultAppPort = Number(process.env.DEFAULT_APP_PORT);
+const PORT =
+  defaultAppPort || (rawPort && rawPort !== nginxPort ? rawPort : 3000);
 const IS_VERCEL = Boolean(process.env.VERCEL);
 
 export async function createApp(options: {attachFrontend?: boolean} = {attachFrontend: true}) {

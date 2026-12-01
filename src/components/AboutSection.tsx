@@ -9,8 +9,8 @@ import {ResilientImage} from './ResilientImage';
 const DISCIPLINE_META = [
   {href: '#mission', icon: BookOpen, previewCode: 'القرآن'},
   {href: '#videos', icon: Video, previewCode: '▶ HD'},
-  {href: '#contact', icon: PenTool, previewCode: 'خط عربي'},
-  {href: '#contact', icon: Compass, previewCode: '✦ 8-FOLD'},
+  {href: '#gallery', icon: PenTool, previewCode: 'خط عربي'},
+  {href: '#gallery', icon: Compass, previewCode: '✦ 8-FOLD'},
 ];
 
 export function AboutSection({

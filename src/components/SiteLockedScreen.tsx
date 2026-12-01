@@ -8,7 +8,6 @@ interface SiteLockedScreenProps {
   publicEmail: string;
   siteLock: SiteLockConfig;
   onUnlocked: () => void;
-  onOpenAdmin: () => void;
 }
 
 export function SiteLockedScreen({
@@ -16,7 +15,6 @@ export function SiteLockedScreen({
   publicEmail,
   siteLock,
   onUnlocked,
-  onOpenAdmin,
 }: SiteLockedScreenProps) {
   const [passcode, setPasscode] = useState('');
   const [error, setError] = useState('');
@@ -116,8 +114,8 @@ export function SiteLockedScreen({
           </form>
         )}
 
-        <div className="pt-4 border-t border-white/10 flex flex-wrap items-center justify-center gap-4 text-xs text-zinc-400">
-          {publicEmail && (
+        {publicEmail && (
+          <div className="pt-4 border-t border-white/10 flex items-center justify-center text-xs text-zinc-400">
             <a
               href={buildGmailComposeUrl({to: publicEmail})}
               target="_blank"
@@ -127,16 +125,8 @@ export function SiteLockedScreen({
               <Mail className="w-3.5 h-3.5 text-accent" />
               <span dir="ltr">{publicEmail}</span>
             </a>
-          )}
-          <button
-            type="button"
-            onClick={onOpenAdmin}
-            className="inline-flex items-center gap-1.5 text-zinc-500 hover:text-accent transition-colors cursor-pointer"
-          >
-            <Lock className="w-3 h-3" />
-            <span>Admin Portal</span>
-          </button>
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

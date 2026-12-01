@@ -2,14 +2,32 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import type {Express, NextFunction, Request, Response} from 'express';
+import {initializeApp, getApps, getApp} from 'firebase-admin/app';
+import {getAuth} from 'firebase-admin/auth';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import firebaseConfig from '../firebase-applet-config.json' with {type: 'json'};
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
+const ADMIN_OWNER_EMAIL = 'farhanworkonly282@gmail.com';
 const DEFAULT_RECIPIENT_EMAILS = ['farhanart282@gmail.com', 'farhanworkonly282@gmail.com'];
 const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 
+const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+const FIRESTORE_DB_ID = firebaseConfig.firestoreDatabaseId || '(default)';
+const FIRESTORE_DOC_ROOT = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DB_ID}/documents`;
+const FIRESTORE_DB_PREFIX = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DB_ID}/documents`;
+
+const adminFirebaseApp =
+  getApps().length > 0
+    ? getApp()
+    : initializeApp({
+        projectId: FIREBASE_PROJECT_ID,
+      });
+const adminAuth = getAuth(adminFirebaseApp);
+
+const SESSION_COOKIE_NAME = 'admin_session';
 const runtimeSessionSecret = crypto.randomBytes(32).toString('hex');
 const revokedTokenIds = new Set<string>();
 
@@ -21,7 +39,51 @@ const translateRateBuckets = new Map<string, {count: number; resetAt: number}>()
 interface StoredAuthRecord {
   salt: string;
   hash: string;
+  tokenVersion?: number;
+  envDigest?: string;
   createdAt: string;
+  updatedAt?: string;
+}
+
+type AdminUserRole = 'admin' | 'editor' | 'moderator' | 'viewer';
+type AdminUserStatus = 'active' | 'suspended';
+
+interface ManagedPermissions {
+  manageContent: boolean;
+  manageMedia: boolean;
+  manageLinks: boolean;
+  manageSettings: boolean;
+  manageUsers: boolean;
+  viewAnalytics: boolean;
+  manageInquiries: boolean;
+}
+
+interface ManagedUserRecord {
+  id: string;
+  name: string;
+  email: string;
+  role: AdminUserRole;
+  status: AdminUserStatus;
+  permissions: ManagedPermissions;
+  isPrimary?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ActivityLogEntry {
+  id: string;
+  type: 'auth' | 'content' | 'media' | 'users' | 'settings' | 'visitor';
+  action: string;
+  detail: string;
+  createdAt: string;
+}
+
+interface StoredAnalyticsData {
+  totalViews: number;
+  dailyViews: Record<string, number>;
+  eventCounts: Record<string, number>;
+  topTargets: Record<string, number>;
+  activityLog: ActivityLogEntry[];
 }
 
 interface InquiryRecord {
@@ -61,9 +123,23 @@ interface StoredSiteFeatures {
   mouseEffects: boolean;
   showAbout: boolean;
   showMission: boolean;
+  showGallery: boolean;
   showVideos: boolean;
   showContact: boolean;
   showSocial: boolean;
+}
+
+interface StoredCalligraphyWork {
+  id: string;
+  title: string;
+  arabicPhrase: string;
+  translation: string;
+  style: string;
+  medium: string;
+  year: string;
+  dimensions: string;
+  imageUrl: string;
+  description: string;
 }
 
 interface StoredSiteOverrides {
@@ -76,6 +152,7 @@ interface StoredSiteOverrides {
     customThumbnail?: string;
     description: string;
   }>;
+  calligraphyWorks?: StoredCalligraphyWork[];
   heroIntro?: string;
   heroSubtitle?: string;
   locationText?: string;
@@ -102,6 +179,16 @@ interface StoredSiteOverrides {
   };
 }
 
+interface AdminVaultRecord {
+  setupComplete: boolean;
+  passcodeSalt: string;
+  passcodeHash: string;
+  tokenVersion: number;
+  ownerEmail: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 const PORTRAIT_MIME_TYPES: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -122,6 +209,14 @@ const VALID_THEMES = new Set([
   'bronze-obsidian',
 ]);
 
+const VALID_CALLIGRAPHY_STYLES = new Set([
+  'Thuluth',
+  'Diwani',
+  'Kufic',
+  'Naskh',
+  'Sunbuli',
+]);
+
 const VALID_LINK_ICONS = new Set([
   'globe',
   'youtube',
@@ -132,6 +227,186 @@ const VALID_LINK_ICONS = new Set([
   'share',
   'link',
 ]);
+
+// --- Firestore REST helpers (authorized via caller's verified Firebase ID token) ---
+type FirestoreValue =
+  | {nullValue: null}
+  | {booleanValue: boolean}
+  | {integerValue: string}
+  | {doubleValue: number}
+  | {timestampValue: string}
+  | {stringValue: string}
+  | {arrayValue: {values?: FirestoreValue[]}}
+  | {mapValue: {fields?: Record<string, FirestoreValue>}};
+
+function toFirestoreValue(val: unknown): FirestoreValue {
+  if (val === null || val === undefined) return {nullValue: null};
+  if (typeof val === 'boolean') return {booleanValue: val};
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? {integerValue: String(val)} : {doubleValue: val};
+  }
+  if (typeof val === 'string') return {stringValue: val};
+  if (Array.isArray(val)) {
+    return {arrayValue: {values: val.map((item) => toFirestoreValue(item))}};
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, FirestoreValue> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        fields[k] = toFirestoreValue(v);
+      }
+    }
+    return {mapValue: {fields}};
+  }
+  return {stringValue: String(val)};
+}
+
+function fromFirestoreValue(val: FirestoreValue | undefined): unknown {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('nullValue' in val) return null;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('stringValue' in val) return val.stringValue;
+  if ('arrayValue' in val) {
+    return (val.arrayValue.values || []).map((item) => fromFirestoreValue(item));
+  }
+  if ('mapValue' in val) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+      out[k] = fromFirestoreValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function decodeFirestoreDoc(json: unknown): Record<string, unknown> | null {
+  if (!json || typeof json !== 'object') return null;
+  const fields = (json as {fields?: Record<string, FirestoreValue>}).fields;
+  if (!fields || typeof fields !== 'object') return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = fromFirestoreValue(v);
+  }
+  return out;
+}
+
+async function firestoreGet(
+  docPath: string,
+  idToken?: string,
+): Promise<{exists: boolean; data: Record<string, unknown> | null}> {
+  const headers: Record<string, string> = {};
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+  const res = await fetch(`${FIRESTORE_DOC_ROOT}/${docPath}`, {
+    method: 'GET',
+    headers,
+    signal: AbortSignal.timeout(8000),
+  });
+  if (res.status === 404) {
+    return {exists: false, data: null};
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Firestore read error (${res.status}): ${text.slice(0, 180)}`);
+  }
+  const json = await res.json();
+  return {exists: true, data: decodeFirestoreDoc(json)};
+}
+
+interface FirestoreCommitWrite {
+  docPath: string;
+  fields: Record<string, unknown>;
+  updateMask?: string[];
+  serverTimestampFields?: string[];
+  existsPrecondition?: boolean;
+}
+
+async function firestoreCommit(
+  writes: FirestoreCommitWrite[],
+  idToken?: string,
+): Promise<void> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (idToken) {
+    headers.Authorization = `Bearer ${idToken}`;
+  }
+
+  const formattedWrites = writes.map((w) => {
+    const fields: Record<string, FirestoreValue> = {};
+    for (const [k, v] of Object.entries(w.fields)) {
+      if (v !== undefined) {
+        fields[k] = toFirestoreValue(v);
+      }
+    }
+    const writeObj: Record<string, unknown> = {
+      update: {
+        name: `${FIRESTORE_DB_PREFIX}/${w.docPath}`,
+        fields,
+      },
+    };
+    if (w.updateMask && w.updateMask.length > 0) {
+      writeObj.updateMask = {fieldPaths: w.updateMask};
+    }
+    if (typeof w.existsPrecondition === 'boolean') {
+      writeObj.currentDocument = {exists: w.existsPrecondition};
+    }
+    if (w.serverTimestampFields && w.serverTimestampFields.length > 0) {
+      writeObj.updateTransforms = w.serverTimestampFields.map((fieldPath) => ({
+        fieldPath,
+        setToServerValue: 'REQUEST_TIME',
+      }));
+    }
+    return writeObj;
+  });
+
+  const res = await fetch(`${FIRESTORE_DOC_ROOT}:commit`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({writes: formattedWrites}),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Firestore write error (${res.status}): ${text.slice(0, 220)}`);
+  }
+}
+
+async function firestoreDelete(docPath: string, idToken: string): Promise<void> {
+  const res = await fetch(`${FIRESTORE_DOC_ROOT}/${docPath}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok && res.status !== 404) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`Firestore delete error (${res.status}): ${text.slice(0, 180)}`);
+  }
+}
+
+async function verifyAdminIdToken(
+  rawToken: unknown,
+): Promise<{uid: string; email: string; authTime: number} | null> {
+  if (typeof rawToken !== 'string' || !rawToken.trim()) return null;
+  try {
+    const decoded = await adminAuth.verifyIdToken(rawToken.trim());
+    if (!decoded.email_verified || !decoded.email) return null;
+    if (decoded.email.toLowerCase() !== ADMIN_OWNER_EMAIL) return null;
+    return {
+      uid: decoded.uid,
+      email: decoded.email.toLowerCase(),
+      authTime: typeof decoded.auth_time === 'number' ? decoded.auth_time : 0,
+    };
+  } catch {
+    return null;
+  }
+}
 
 function resolveStoragePaths(explicitDataDir?: string) {
   const dataDir = explicitDataDir
@@ -154,6 +429,8 @@ function resolveStoragePaths(explicitDataDir?: string) {
     authFile: resolveFile('admin-auth.json'),
     siteFile: resolveFile('site-data.json'),
     inquiriesFile: resolveFile('inquiries.json'),
+    usersFile: resolveFile('users.json'),
+    analyticsFile: resolveFile('analytics.json'),
   };
 }
 
@@ -199,12 +476,103 @@ function isRateLimited(
   return false;
 }
 
-function getSessionSigningKey(authFile: string): string {
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!name) continue;
+    try {
+      cookies[name] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[name] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
+    return true;
+  }
+  return IS_VERCEL;
+}
+
+function buildSessionCookieHeader(req: Request, value: string, maxAgeSeconds: number): string {
+  const encoded = encodeURIComponent(value);
+  const base = `${SESSION_COOKIE_NAME}=${encoded}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly`;
+  if (isHttpsRequest(req)) {
+    return `${base}; Secure; SameSite=None; Partitioned`;
+  }
+  return `${base}; SameSite=Lax`;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(req, token, Math.floor(SESSION_TTL_MS / 1000)),
+  );
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(req, '', 0));
+}
+
+function extractSessionToken(req: Request): {token: string; source: 'bearer' | 'cookie'} | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const raw = authHeader.slice('Bearer '.length).trim();
+    if (raw) return {token: raw, source: 'bearer'};
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (typeof cookieToken === 'string' && cookieToken.trim()) {
+    return {token: cookieToken.trim(), source: 'cookie'};
+  }
+  return null;
+}
+
+function isCsrfSafeForCookieMutation(req: Request): boolean {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return true;
+  }
+  const xrw = req.headers['x-requested-with'];
+  if (typeof xrw === 'string' && xrw.toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const hostHeader =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '') || (typeof req.headers.host === 'string' ? req.headers.host.trim() : '');
+  if (typeof origin === 'string' && hostHeader) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost === hostHeader.toLowerCase()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function getSessionSigningKey(authFile: string, privateVaultHash?: string): string {
   const explicit = process.env.ADMIN_SESSION_SECRET?.trim();
   if (explicit) return explicit;
   const envPass = process.env.ADMIN_PASSCODE?.trim();
   if (envPass) {
     return crypto.createHmac('sha256', 'farhan-session-key-v1').update(envPass).digest('hex');
+  }
+  if (privateVaultHash) {
+    return crypto
+      .createHmac('sha256', 'farhan-session-key-v1')
+      .update(privateVaultHash)
+      .digest('hex');
   }
   const storedAuth = readJsonFile<StoredAuthRecord | null>(authFile, null);
   if (storedAuth?.hash) {
@@ -216,22 +584,38 @@ function getSessionSigningKey(authFile: string): string {
   return runtimeSessionSecret;
 }
 
-function createSessionToken(authFile: string): string {
+interface VerifiedSessionClaims {
+  jti: string;
+  tv: number;
+  uid?: string;
+}
+
+function createSessionToken(
+  authFile: string,
+  tokenVersion = 1,
+  uid?: string,
+  privateVaultHash?: string,
+): string {
   const payload = {
     exp: Date.now() + SESSION_TTL_MS,
     jti: crypto.randomBytes(16).toString('hex'),
+    tv: tokenVersion,
+    ...(uid ? {uid} : {}),
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sigB64 = crypto
-    .createHmac('sha256', getSessionSigningKey(authFile))
+    .createHmac('sha256', getSessionSigningKey(authFile, privateVaultHash))
     .update(payloadB64)
     .digest('base64url');
   return `${payloadB64}.${sigB64}`;
 }
 
-function verifyBearerToken(authHeader: string | undefined, authFile: string): string | null {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice('Bearer '.length).trim();
+function verifyRawSessionToken(
+  token: string | undefined | null,
+  authFile: string,
+  privateVaultHash?: string,
+): VerifiedSessionClaims | null {
+  if (!token) return null;
   const dotIdx = token.indexOf('.');
   if (dotIdx <= 0) return null;
 
@@ -240,7 +624,7 @@ function verifyBearerToken(authHeader: string | undefined, authFile: string): st
   if (!payloadB64 || !sigB64) return null;
 
   const expectedSig = crypto
-    .createHmac('sha256', getSessionSigningKey(authFile))
+    .createHmac('sha256', getSessionSigningKey(authFile, privateVaultHash))
     .update(payloadB64)
     .digest('base64url');
 
@@ -254,11 +638,17 @@ function verifyBearerToken(authHeader: string | undefined, authFile: string): st
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
       exp?: number;
       jti?: string;
+      tv?: number;
+      uid?: string;
     };
     if (typeof parsed.exp !== 'number' || typeof parsed.jti !== 'string') return null;
     if (Date.now() > parsed.exp) return null;
     if (revokedTokenIds.has(parsed.jti)) return null;
-    return parsed.jti;
+    return {
+      jti: parsed.jti,
+      tv: typeof parsed.tv === 'number' ? parsed.tv : 1,
+      uid: typeof parsed.uid === 'string' ? parsed.uid : undefined,
+    };
   } catch {
     return null;
   }
@@ -270,16 +660,139 @@ function hashPasscode(passcode: string, salt?: string): {salt: string; hash: str
   return {salt: usedSalt, hash: derived};
 }
 
+function hashEnvDigest(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
 function verifyEnvPasscode(input: string, envPasscode: string): boolean {
   const inputDigest = crypto.createHash('sha256').update(input).digest();
   const envDigest = crypto.createHash('sha256').update(envPasscode).digest();
   return crypto.timingSafeEqual(inputDigest, envDigest);
 }
 
-function verifyStoredPasscode(input: string, record: StoredAuthRecord): boolean {
-  const {hash} = hashPasscode(input, record.salt);
+function getEffectiveLocalAuth(authFile: string, envPasscode: string): StoredAuthRecord | null {
+  const stored = readJsonFile<StoredAuthRecord | null>(authFile, null);
+  if (!stored || !stored.salt || !stored.hash) return null;
+  if (envPasscode) {
+    const currentDigest = hashEnvDigest(envPasscode);
+    if (!stored.envDigest || stored.envDigest !== currentDigest) {
+      return null;
+    }
+  }
+  return stored;
+}
+
+function getDefaultPermissionsForRole(role: AdminUserRole): ManagedPermissions {
+  if (role === 'admin') {
+    return {
+      manageContent: true,
+      manageMedia: true,
+      manageLinks: true,
+      manageSettings: true,
+      manageUsers: true,
+      viewAnalytics: true,
+      manageInquiries: true,
+    };
+  }
+  if (role === 'editor') {
+    return {
+      manageContent: true,
+      manageMedia: true,
+      manageLinks: true,
+      manageSettings: false,
+      manageUsers: false,
+      viewAnalytics: true,
+      manageInquiries: false,
+    };
+  }
+  if (role === 'moderator') {
+    return {
+      manageContent: false,
+      manageMedia: false,
+      manageLinks: false,
+      manageSettings: false,
+      manageUsers: false,
+      viewAnalytics: true,
+      manageInquiries: true,
+    };
+  }
+  return {
+    manageContent: false,
+    manageMedia: false,
+    manageLinks: false,
+    manageSettings: false,
+    manageUsers: false,
+    viewAnalytics: true,
+    manageInquiries: false,
+  };
+}
+
+function getManagedUsers(usersFile: string, dataDir: string): ManagedUserRecord[] {
+  const existing = readJsonFile<ManagedUserRecord[] | null>(usersFile, null);
+  if (Array.isArray(existing) && existing.length > 0) {
+    return existing;
+  }
+  const now = new Date().toISOString();
+  const initial: ManagedUserRecord[] = [
+    {
+      id: 'usr_primary_admin',
+      name: 'Hafiz Muhamed Farhan',
+      email: ADMIN_OWNER_EMAIL,
+      role: 'admin',
+      status: 'active',
+      permissions: getDefaultPermissionsForRole('admin'),
+      isPrimary: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  writeJsonFile(dataDir, usersFile, initial);
+  return initial;
+}
+
+function readAnalytics(analyticsFile: string): StoredAnalyticsData {
+  const fallback: StoredAnalyticsData = {
+    totalViews: 0,
+    dailyViews: {},
+    eventCounts: {},
+    topTargets: {},
+    activityLog: [],
+  };
+  const loaded = readJsonFile<Partial<StoredAnalyticsData> | null>(analyticsFile, null);
+  if (!loaded || typeof loaded !== 'object') return fallback;
+  return {
+    totalViews: typeof loaded.totalViews === 'number' ? loaded.totalViews : 0,
+    dailyViews: loaded.dailyViews && typeof loaded.dailyViews === 'object' ? loaded.dailyViews : {},
+    eventCounts: loaded.eventCounts && typeof loaded.eventCounts === 'object' ? loaded.eventCounts : {},
+    topTargets: loaded.topTargets && typeof loaded.topTargets === 'object' ? loaded.topTargets : {},
+    activityLog: Array.isArray(loaded.activityLog) ? loaded.activityLog : [],
+  };
+}
+
+function appendActivityLog(
+  dataDir: string,
+  analyticsFile: string,
+  entry: Omit<ActivityLogEntry, 'id' | 'createdAt'>,
+): void {
+  try {
+    const data = readAnalytics(analyticsFile);
+    data.activityLog.unshift({
+      id: `act_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      ...entry,
+      createdAt: new Date().toISOString(),
+    });
+    data.activityLog = data.activityLog.slice(0, 80);
+    writeJsonFile(dataDir, analyticsFile, data);
+  } catch {
+    // Non-fatal on ephemeral filesystems
+  }
+}
+
+function verifyStoredPasscode(input: string, salt: string, expectedHash: string): boolean {
+  if (!salt || !expectedHash) return false;
+  const {hash} = hashPasscode(input, salt);
   const a = Buffer.from(hash, 'hex');
-  const b = Buffer.from(record.hash, 'hex');
+  const b = Buffer.from(expectedHash, 'hex');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
@@ -359,17 +872,91 @@ function toPublicSiteData(stored: StoredSiteOverrides) {
   };
 }
 
+function extractAdminVault(doc: Record<string, unknown> | null): AdminVaultRecord | null {
+  if (!doc) return null;
+  if (
+    doc.setupComplete === true &&
+    typeof doc.passcodeSalt === 'string' &&
+    typeof doc.passcodeHash === 'string'
+  ) {
+    return {
+      setupComplete: true,
+      passcodeSalt: doc.passcodeSalt,
+      passcodeHash: doc.passcodeHash,
+      tokenVersion: typeof doc.tokenVersion === 'number' ? doc.tokenVersion : 1,
+      ownerEmail: typeof doc.ownerEmail === 'string' ? doc.ownerEmail : ADMIN_OWNER_EMAIL,
+      createdAt: typeof doc.createdAt === 'string' ? doc.createdAt : undefined,
+      updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : undefined,
+    };
+  }
+  return null;
+}
+
 export function createApiApp(options: {dataDir?: string} = {}): Express {
   const paths = resolveStoragePaths(options.dataDir);
   const app = express();
   app.set('trust proxy', true);
 
-  const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
-    const token = verifyBearerToken(req.headers.authorization, paths.authFile);
-    if (!token) {
+  const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
       res.status(401).json({error: 'Admin authentication required.'});
       return;
     }
+
+    if (extracted.source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+      res.status(403).json({error: 'Invalid request origin for cookie-authenticated session.'});
+      return;
+    }
+
+    const headerIdToken =
+      typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+    const bodyObj =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : undefined;
+    const bodyIdToken = typeof bodyObj?.idToken === 'string' ? bodyObj.idToken.trim() : '';
+    const effectiveIdToken = headerIdToken || bodyIdToken;
+
+    let vaultHash: string | undefined;
+    let vaultVersion: number | undefined;
+
+    if (effectiveIdToken) {
+      const adminUser = await verifyAdminIdToken(effectiveIdToken);
+      if (!adminUser) {
+        res.status(401).json({error: 'Owner Google verification expired. Please re-verify and try again.'});
+        return;
+      }
+      try {
+        const vaultRes = await firestoreGet('admin_vault/credentials', effectiveIdToken);
+        const vault = extractAdminVault(vaultRes.data);
+        if (vault) {
+          vaultHash = vault.passcodeHash;
+          vaultVersion = vault.tokenVersion;
+        }
+      } catch {
+        // Proceed with env/fallback signing key if vault read fails transiently
+      }
+    }
+
+    const localAuth = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
+    const effectiveVersion =
+      typeof vaultVersion === 'number'
+        ? Math.max(vaultVersion, localAuth?.tokenVersion || 1)
+        : localAuth?.tokenVersion || 1;
+
+    const claims = verifyRawSessionToken(extracted.token, paths.authFile, vaultHash);
+    if (!claims) {
+      res.status(401).json({error: 'Admin authentication required.'});
+      return;
+    }
+    if (claims.tv < effectiveVersion) {
+      clearSessionCookie(req, res);
+      res.status(401).json({error: 'Session invalidated after password update. Please sign in again.'});
+      return;
+    }
+
+    (req as Request & {adminClaims?: VerifiedSessionClaims}).adminClaims = claims;
     next();
   };
 
@@ -428,14 +1015,36 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       fs.writeFileSync(tempPath, buf);
       fs.renameSync(tempPath, targetPath);
 
-      res.json({url: `/api/uploads/${fileName}`});
+      appendActivityLog(paths.dataDir, paths.analyticsFile, {
+        type: 'media',
+        action: 'Uploaded image file',
+        detail: `${fileName} (${Math.max(1, Math.round(buf.length / 1024))} KB)`,
+      });
+
+      res.json({url: `/api/uploads/${fileName}`, filename: fileName, sizeBytes: buf.length});
     },
   );
 
   app.use(express.json({limit: '64kb'}));
 
-  // Public site overrides (sanitized so private lock passcode hashes are never exposed)
-  app.get('/api/site-data', (_req, res) => {
+  // Public site overrides: read persistent Firestore site_config/main first, fallback to local file
+  app.get('/api/site-data', async (_req, res) => {
+    try {
+      const remote = await firestoreGet('site_config/main');
+      if (remote.exists && remote.data) {
+        const localStored = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
+        const merged = {
+          ...toPublicSiteData(localStored),
+          ...(remote.data as Record<string, unknown>),
+        };
+        delete (merged as Record<string, unknown>).updatedAt;
+        res.json(merged);
+        return;
+      }
+    } catch {
+      // Fallback to local stored file if Firestore read fails
+    }
+
     const stored = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
     res.json(toPublicSiteData(stored));
   });
@@ -450,11 +1059,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
 
     const stored = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
     const lock = stored.siteLock;
-    if (!lock?.enabled || !lock.passcodeHash || !lock.passcodeSalt) {
-      res.status(400).json({ok: false, error: 'Visitor passcode unlock is not enabled.'});
-      return;
-    }
-
+    const envLockPass = process.env.SITE_LOCK_PASSCODE?.trim() || '';
     const body = req.body as Record<string, unknown> | undefined;
     const passcode = typeof body?.passcode === 'string' ? body.passcode : '';
     if (!passcode) {
@@ -462,11 +1067,17 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       return;
     }
 
-    const valid = verifyStoredPasscode(passcode, {
-      salt: lock.passcodeSalt,
-      hash: lock.passcodeHash,
-      createdAt: '',
-    });
+    if (envLockPass && verifyEnvPasscode(passcode, envLockPass)) {
+      res.json({ok: true});
+      return;
+    }
+
+    if (!lock?.enabled || !lock.passcodeHash || !lock.passcodeSalt) {
+      res.status(400).json({ok: false, error: 'Visitor passcode unlock is not enabled.'});
+      return;
+    }
+
+    const valid = verifyStoredPasscode(passcode, lock.passcodeSalt, lock.passcodeHash);
     if (!valid) {
       res.status(401).json({ok: false, error: 'Incorrect access passcode.'});
       return;
@@ -601,59 +1212,171 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
     res.json({ok: true, cached: false, translated});
   });
 
-  // Admin auth & environment capability status (never leaks secret values)
-  app.get('/api/admin/status', (req, res) => {
+  // Persistent Admin Setup & Auth Status (source of truth: Firestore public_meta/admin_status + ADMIN_PASSCODE env)
+  app.get('/api/admin/status', async (req, res) => {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    const storedAuth = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
-    const authenticated = Boolean(verifyBearerToken(req.headers.authorization, paths.authFile));
     const emailConfigured = Boolean(
       process.env.RESEND_API_KEY?.trim() || process.env.FORMSPREE_ENDPOINT?.trim(),
     );
 
+    let dbSetupComplete = false;
+    let dbChecked = false;
+    try {
+      const remoteStatus = await firestoreGet('public_meta/admin_status');
+      dbChecked = true;
+      dbSetupComplete = remoteStatus.exists && remoteStatus.data?.setupComplete === true;
+    } catch {
+      dbChecked = false;
+    }
+
+    if (!dbChecked && !envPasscode) {
+      res.status(503).json({
+        error: 'Unable to verify persistent database setup state right now. Please retry.',
+      });
+      return;
+    }
+
+    const headerIdToken =
+      typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+    let vaultHash: string | undefined;
+    let vaultVersion: number | undefined;
+    let idValid = true;
+    if (headerIdToken) {
+      const adminUser = await verifyAdminIdToken(headerIdToken);
+      if (!adminUser) {
+        idValid = false;
+      } else {
+        try {
+          const vaultRes = await firestoreGet('admin_vault/credentials', headerIdToken);
+          const vault = extractAdminVault(vaultRes.data);
+          if (vault) {
+            vaultHash = vault.passcodeHash;
+            vaultVersion = vault.tokenVersion;
+          }
+        } catch {
+          // Keep current status
+        }
+      }
+    }
+
+    const localAuth = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
+    const activeVersion =
+      typeof vaultVersion === 'number'
+        ? Math.max(vaultVersion, localAuth?.tokenVersion || 1)
+        : localAuth?.tokenVersion || 1;
+
+    const extracted = extractSessionToken(req);
+    const claims =
+      idValid && extracted
+        ? verifyRawSessionToken(extracted.token, paths.authFile, vaultHash)
+        : null;
+    const authenticated =
+      Boolean(claims) && claims !== null && claims.tv >= activeVersion;
+
+    if (extracted && !authenticated) {
+      clearSessionCookie(req, res);
+    }
+
+    const passwordConfigured = Boolean(envPasscode || dbSetupComplete || localAuth?.hash);
+
     res.json({
       envConfigured: Boolean(envPasscode),
-      needsSetup: !envPasscode && !storedAuth,
+      dbSetupComplete,
+      passwordConfigured,
+      needsSetup: !passwordConfigured,
       authenticated,
       emailConfigured,
-      vercelEphemeral: IS_VERCEL && !envPasscode,
+      vercelEphemeral: false,
     });
   });
 
-  // First-run admin passcode setup (locked once claimed or if ADMIN_PASSCODE is set)
-  app.post('/api/admin/bootstrap', (req, res) => {
+  // One-time initial Admin setup (persists passcode hash + setupComplete=true in Firestore permanently)
+  app.post('/api/admin/bootstrap', async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(authRateBuckets, clientIp, 10, 10 * 60 * 1000)) {
       res.status(429).json({error: 'Too many attempts. Please wait a few minutes.'});
       return;
     }
 
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    const existing = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
-    if (envPasscode || existing) {
-      res.status(403).json({error: 'Admin passcode is already configured.'});
+    const body = req.body as Record<string, unknown> | undefined;
+    const idToken = typeof body?.idToken === 'string' ? body.idToken.trim() : '';
+    const passcode = typeof body?.passcode === 'string' ? body.passcode : '';
+    const confirmPasscode = typeof body?.confirmPasscode === 'string' ? body.confirmPasscode : '';
+
+    const adminUser = await verifyAdminIdToken(idToken);
+    if (!adminUser) {
+      res.status(401).json({
+        error: `Please verify the authorized Google owner account (${ADMIN_OWNER_EMAIL}) first.`,
+      });
       return;
     }
 
-    const body = req.body as Record<string, unknown> | undefined;
-    const passcode = typeof body?.passcode === 'string' ? body.passcode : '';
-    if (passcode.length < 6 || passcode.length > 128) {
-      res.status(400).json({error: 'Passcode must be between 6 and 128 characters.'});
+    try {
+      const existingStatus = await firestoreGet('public_meta/admin_status', idToken);
+      const existingVault = await firestoreGet('admin_vault/credentials', idToken);
+      if (existingStatus.exists || existingVault.exists) {
+        res.status(403).json({
+          error: 'Admin Portal has already been claimed. Please use Admin Sign In.',
+        });
+        return;
+      }
+    } catch {
+      res.status(503).json({error: 'Database check failed while verifying setup status. Please retry.'});
+      return;
+    }
+
+    if (passcode.length < 8 || passcode.length > 128) {
+      res.status(400).json({error: 'Admin passcode must be at least 8 characters.'});
+      return;
+    }
+    if (confirmPasscode && passcode !== confirmPasscode) {
+      res.status(400).json({error: 'Passcode confirmation does not match.'});
       return;
     }
 
     const {salt, hash} = hashPasscode(passcode);
-    writeJsonFile(paths.dataDir, paths.authFile, {
-      salt,
-      hash,
-      createdAt: new Date().toISOString(),
-    });
+    try {
+      await firestoreCommit(
+        [
+          {
+            docPath: 'admin_vault/credentials',
+            existsPrecondition: false,
+            fields: {
+              setupComplete: true,
+              passcodeSalt: salt,
+              passcodeHash: hash,
+              tokenVersion: 1,
+              ownerEmail: adminUser.email,
+            },
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+          },
+          {
+            docPath: 'public_meta/admin_status',
+            existsPrecondition: false,
+            fields: {
+              setupComplete: true,
+            },
+            serverTimestampFields: ['updatedAt'],
+          },
+        ],
+        idToken,
+      );
+    } catch (err) {
+      console.error('Bootstrap Firestore commit failed:', err);
+      res.status(409).json({
+        error:
+          'Unable to complete initial setup (portal may already be claimed). Refresh and try signing in.',
+      });
+      return;
+    }
 
-    const token = createSessionToken(paths.authFile);
-    res.json({token});
+    const token = createSessionToken(paths.authFile, 1, adminUser.uid, hash);
+    setSessionCookie(req, res, token);
+    res.json({token, tokenVersion: 1, authenticated: true});
   });
 
-  // Admin sign-in
-  app.post('/api/admin/login', (req, res) => {
+  // Admin Login (verifies Admin Password securely on the backend and issues HttpOnly session cookie)
+  app.post('/api/admin/login', async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(authRateBuckets, clientIp, 10, 10 * 60 * 1000)) {
       res.status(429).json({error: 'Too many sign-in attempts. Please wait a few minutes.'});
@@ -662,85 +1385,433 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
 
     const body = req.body as Record<string, unknown> | undefined;
     const passcode = typeof body?.passcode === 'string' ? body.passcode : '';
+    const idToken = typeof body?.idToken === 'string' ? body.idToken.trim() : '';
+
     if (!passcode) {
-      res.status(400).json({error: 'Passcode is required.'});
+      res.status(400).json({error: 'Admin password is required.'});
       return;
     }
 
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    if (envPasscode) {
-      if (!verifyEnvPasscode(passcode, envPasscode)) {
-        res.status(401).json({error: 'Incorrect admin passcode.'});
+    const adminUser = idToken ? await verifyAdminIdToken(idToken) : null;
+    const localAuth = getEffectiveLocalAuth(paths.authFile, envPasscode);
+
+    if (adminUser) {
+      try {
+        const vaultRes = await firestoreGet('admin_vault/credentials', idToken);
+        const vault = extractAdminVault(vaultRes.data);
+        if (vault) {
+          if (!verifyStoredPasscode(passcode, vault.passcodeSalt, vault.passcodeHash)) {
+            appendActivityLog(paths.dataDir, paths.analyticsFile, {
+              type: 'auth',
+              action: 'Failed admin login attempt',
+              detail: 'Incorrect admin password submitted',
+            });
+            res.status(401).json({error: 'Incorrect admin password.'});
+            return;
+          }
+          const tv = Math.max(vault.tokenVersion, localAuth?.tokenVersion || 1);
+          const sessionToken = createSessionToken(
+            paths.authFile,
+            tv,
+            adminUser.uid,
+            vault.passcodeHash,
+          );
+          setSessionCookie(req, res, sessionToken);
+          appendActivityLog(paths.dataDir, paths.analyticsFile, {
+            type: 'auth',
+            action: 'Admin logged in',
+            detail: 'Authenticated via password & cloud vault',
+          });
+          res.json({
+            token: sessionToken,
+            tokenVersion: tv,
+            authenticated: true,
+          });
+          return;
+        }
+      } catch {
+        res.status(503).json({error: 'Unable to reach credential database. Please retry.'});
         return;
       }
-      res.json({token: createSessionToken(paths.authFile)});
-      return;
     }
 
-    const storedAuth = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
-    if (!storedAuth) {
-      res.status(409).json({error: 'Admin passcode has not been set up yet.'});
-      return;
-    }
-
-    if (!verifyStoredPasscode(passcode, storedAuth)) {
-      res.status(401).json({error: 'Incorrect admin passcode.'});
-      return;
-    }
-
-    res.json({token: createSessionToken(paths.authFile)});
-  });
-
-  // Change local passcode (only when ADMIN_PASSCODE env var is not set)
-  app.post('/api/admin/change-passcode', requireAdmin, (req, res) => {
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
-    if (envPasscode) {
-      res.status(403).json({
-        error: 'Passcode is managed by the ADMIN_PASSCODE environment secret.',
+    if (localAuth) {
+      if (!verifyStoredPasscode(passcode, localAuth.salt, localAuth.hash)) {
+        appendActivityLog(paths.dataDir, paths.analyticsFile, {
+          type: 'auth',
+          action: 'Failed admin login attempt',
+          detail: 'Incorrect admin password submitted',
+        });
+        res.status(401).json({error: 'Incorrect admin password.'});
+        return;
+      }
+      const tv = localAuth.tokenVersion || 1;
+      const sessionToken = createSessionToken(paths.authFile, tv, adminUser?.uid);
+      setSessionCookie(req, res, sessionToken);
+      appendActivityLog(paths.dataDir, paths.analyticsFile, {
+        type: 'auth',
+        action: 'Admin logged in',
+        detail: 'Authenticated via persistent password hash',
+      });
+      res.json({
+        token: sessionToken,
+        tokenVersion: tv,
+        authenticated: true,
       });
       return;
     }
 
-    const storedAuth = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
-    if (!storedAuth) {
-      res.status(409).json({error: 'No stored passcode found.'});
+    if (envPasscode) {
+      if (!verifyEnvPasscode(passcode, envPasscode)) {
+        appendActivityLog(paths.dataDir, paths.analyticsFile, {
+          type: 'auth',
+          action: 'Failed admin login attempt',
+          detail: 'Incorrect admin password submitted',
+        });
+        res.status(401).json({error: 'Incorrect admin password.'});
+        return;
+      }
+      const prevStored = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
+      const tv = prevStored?.tokenVersion || 1;
+      const sessionToken = createSessionToken(paths.authFile, tv, adminUser?.uid);
+      setSessionCookie(req, res, sessionToken);
+      appendActivityLog(paths.dataDir, paths.analyticsFile, {
+        type: 'auth',
+        action: 'Admin logged in',
+        detail: 'Authenticated via server admin secret',
+      });
+      res.json({
+        token: sessionToken,
+        tokenVersion: tv,
+        authenticated: true,
+      });
+      return;
+    }
+
+    res.status(503).json({
+      error: 'Admin password is not configured on the server yet. Set ADMIN_PASSCODE in server environment variables.',
+    });
+  });
+
+  // Change Admin Password (authenticated, rate-limited, verifies current password on server, min 8 chars, rotates tokenVersion & invalidates old sessions)
+  app.post('/api/admin/change-passcode', requireAdmin, async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(authRateBuckets, clientIp, 10, 10 * 60 * 1000)) {
+      res.status(429).json({error: 'Too many password change attempts. Please wait a few minutes.'});
       return;
     }
 
     const body = req.body as Record<string, unknown> | undefined;
     const currentPasscode = typeof body?.currentPasscode === 'string' ? body.currentPasscode : '';
     const newPasscode = typeof body?.newPasscode === 'string' ? body.newPasscode : '';
+    const confirmNewPasscode =
+      typeof body?.confirmNewPasscode === 'string' ? body.confirmNewPasscode : '';
+    const headerToken =
+      typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+    const idToken =
+      typeof body?.idToken === 'string' && body.idToken.trim() ? body.idToken.trim() : headerToken;
 
-    if (!verifyStoredPasscode(currentPasscode, storedAuth)) {
-      res.status(401).json({error: 'Current passcode is incorrect.'});
+    const adminUser = idToken ? await verifyAdminIdToken(idToken) : null;
+
+    if (!currentPasscode) {
+      res.status(400).json({error: 'Current password is required.'});
       return;
     }
-    if (newPasscode.length < 6 || newPasscode.length > 128) {
-      res.status(400).json({error: 'New passcode must be 6–128 characters.'});
+    if (newPasscode.length < 8 || newPasscode.length > 128) {
+      res.status(400).json({error: 'New password must be at least 8 characters.'});
+      return;
+    }
+    if (newPasscode !== confirmNewPasscode) {
+      res.status(400).json({error: 'New password and confirmation do not match.'});
+      return;
+    }
+    if (newPasscode === currentPasscode) {
+      res.status(400).json({error: 'New password must be different from your current password.'});
       return;
     }
 
+    const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
+    const localAuth = getEffectiveLocalAuth(paths.authFile, envPasscode);
+
+    let vault: AdminVaultRecord | null = null;
+    if (adminUser && idToken) {
+      try {
+        const vaultRes = await firestoreGet('admin_vault/credentials', idToken);
+        vault = extractAdminVault(vaultRes.data);
+      } catch {
+        res.status(503).json({error: 'Could not reach persistent credential database. Please try again.'});
+        return;
+      }
+    }
+
+    if (vault) {
+      if (!verifyStoredPasscode(currentPasscode, vault.passcodeSalt, vault.passcodeHash)) {
+        res.status(401).json({error: 'Current password is incorrect.'});
+        return;
+      }
+    } else if (localAuth) {
+      if (!verifyStoredPasscode(currentPasscode, localAuth.salt, localAuth.hash)) {
+        res.status(401).json({error: 'Current password is incorrect.'});
+        return;
+      }
+    } else if (envPasscode) {
+      if (!verifyEnvPasscode(currentPasscode, envPasscode)) {
+        res.status(401).json({error: 'Current password is incorrect.'});
+        return;
+      }
+    } else {
+      res.status(409).json({error: 'No stored admin credentials found.'});
+      return;
+    }
+
+    const prevStored = readJsonFile<StoredAuthRecord | null>(paths.authFile, null);
+    const nextVersion = Math.max(vault?.tokenVersion || 1, prevStored?.tokenVersion || 1) + 1;
     const {salt, hash} = hashPasscode(newPasscode);
+
+    let persistedToCloud = false;
+    if (adminUser && idToken) {
+      try {
+        if (vault) {
+          await firestoreCommit(
+            [
+              {
+                docPath: 'admin_vault/credentials',
+                existsPrecondition: true,
+                fields: {
+                  setupComplete: true,
+                  passcodeSalt: salt,
+                  passcodeHash: hash,
+                  tokenVersion: nextVersion,
+                  ownerEmail: vault.ownerEmail,
+                  createdAt: vault.createdAt || new Date().toISOString(),
+                },
+                updateMask: ['passcodeSalt', 'passcodeHash', 'tokenVersion', 'updatedAt'],
+                serverTimestampFields: ['updatedAt'],
+              },
+            ],
+            idToken,
+          );
+        } else {
+          await firestoreCommit(
+            [
+              {
+                docPath: 'admin_vault/credentials',
+                existsPrecondition: false,
+                fields: {
+                  setupComplete: true,
+                  passcodeSalt: salt,
+                  passcodeHash: hash,
+                  tokenVersion: nextVersion,
+                  ownerEmail: adminUser.email,
+                },
+                serverTimestampFields: ['createdAt', 'updatedAt'],
+              },
+              {
+                docPath: 'public_meta/admin_status',
+                fields: {
+                  setupComplete: true,
+                },
+                serverTimestampFields: ['updatedAt'],
+              },
+            ],
+            idToken,
+          );
+        }
+        persistedToCloud = true;
+      } catch (err) {
+        console.error('Failed updating passcode in Firestore:', err);
+        res.status(500).json({error: 'Could not save new password to database. Please try again.'});
+        return;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
     writeJsonFile(paths.dataDir, paths.authFile, {
       salt,
       hash,
-      createdAt: new Date().toISOString(),
+      tokenVersion: nextVersion,
+      ...(envPasscode ? {envDigest: hashEnvDigest(envPasscode)} : {}),
+      createdAt: prevStored?.createdAt || nowIso,
+      updatedAt: nowIso,
+    } satisfies StoredAuthRecord);
+
+    // Invalidate previous sessions via revoked jti + tokenVersion increment, and rotate the current session cleanly
+    const claims = (req as Request & {adminClaims?: VerifiedSessionClaims}).adminClaims;
+    if (claims?.jti) {
+      revokedTokenIds.add(claims.jti);
+    }
+
+    const rotatedToken = createSessionToken(
+      paths.authFile,
+      nextVersion,
+      adminUser?.uid,
+      persistedToCloud ? hash : undefined,
+    );
+    setSessionCookie(req, res, rotatedToken);
+
+    appendActivityLog(paths.dataDir, paths.analyticsFile, {
+      type: 'settings',
+      action: 'Updated Admin Password',
+      detail: persistedToCloud
+        ? 'Saved hashed password to server store and Cloud Firestore'
+        : 'Saved hashed password to server store & rotated active session',
     });
-    res.json({ok: true});
+
+    res.json({
+      ok: true,
+      token: rotatedToken,
+      tokenVersion: nextVersion,
+      rotated: true,
+      persistedToCloud,
+      requireRelogin: false,
+      message: persistedToCloud
+        ? 'Password updated securely in server storage and Cloud Firestore. Your current session remains active.'
+        : IS_VERCEL
+          ? 'Password updated for active runtime. Update ADMIN_PASSCODE in Vercel Environment Variables to make it permanent across cold serverless deployments.'
+          : 'Password updated securely with scrypt hashing. Previous sessions were invalidated and your current session remains active.',
+    });
+  });
+
+  // Secure Account Recovery (requires fresh Google re-authentication within the last 3 minutes)
+  app.post('/api/admin/recover-passcode', async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(authRateBuckets, clientIp, 5, 15 * 60 * 1000)) {
+      res.status(429).json({error: 'Too many recovery attempts. Please wait 15 minutes.'});
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    const idToken = typeof body?.idToken === 'string' ? body.idToken.trim() : '';
+    const newPasscode = typeof body?.newPasscode === 'string' ? body.newPasscode : '';
+    const confirmNewPasscode =
+      typeof body?.confirmNewPasscode === 'string' ? body.confirmNewPasscode : '';
+
+    const adminUser = await verifyAdminIdToken(idToken);
+    if (!adminUser) {
+      res.status(401).json({
+        error: `Recovery requires verified Google authentication as ${ADMIN_OWNER_EMAIL}.`,
+      });
+      return;
+    }
+
+    const secondsSinceGoogleAuth = Math.floor(Date.now() / 1000) - adminUser.authTime;
+    if (secondsSinceGoogleAuth > 180) {
+      res.status(401).json({
+        error: 'Please complete a fresh Google re-authentication before resetting your password.',
+      });
+      return;
+    }
+
+    if (newPasscode.length < 8 || newPasscode.length > 128) {
+      res.status(400).json({error: 'New password must be at least 8 characters.'});
+      return;
+    }
+    if (newPasscode !== confirmNewPasscode) {
+      res.status(400).json({error: 'New password and confirmation do not match.'});
+      return;
+    }
+
+    try {
+      const vaultRes = await firestoreGet('admin_vault/credentials', idToken);
+      const vault = extractAdminVault(vaultRes.data);
+      const nextVersion = (vault?.tokenVersion || 0) + 1;
+      const {salt, hash} = hashPasscode(newPasscode);
+
+      if (vault) {
+        await firestoreCommit(
+          [
+            {
+              docPath: 'admin_vault/credentials',
+              existsPrecondition: true,
+              fields: {
+                setupComplete: true,
+                passcodeSalt: salt,
+                passcodeHash: hash,
+                tokenVersion: nextVersion,
+                ownerEmail: vault.ownerEmail,
+                createdAt: vault.createdAt || new Date().toISOString(),
+              },
+              updateMask: ['passcodeSalt', 'passcodeHash', 'tokenVersion', 'updatedAt'],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          idToken,
+        );
+      } else {
+        await firestoreCommit(
+          [
+            {
+              docPath: 'admin_vault/credentials',
+              existsPrecondition: false,
+              fields: {
+                setupComplete: true,
+                passcodeSalt: salt,
+                passcodeHash: hash,
+                tokenVersion: 1,
+                ownerEmail: adminUser.email,
+              },
+              serverTimestampFields: ['createdAt', 'updatedAt'],
+            },
+            {
+              docPath: 'public_meta/admin_status',
+              fields: {setupComplete: true},
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          idToken,
+        );
+      }
+
+      res.json({
+        ok: true,
+        message: 'Admin password reset successfully. You can now sign in with your new password.',
+      });
+    } catch (err) {
+      console.error('Recovery error:', err);
+      res.status(500).json({error: 'Could not reset password in persistent database.'});
+    }
   });
 
   app.post('/api/admin/logout', (req, res) => {
-    const tokenId = verifyBearerToken(req.headers.authorization, paths.authFile);
-    if (tokenId) {
-      revokedTokenIds.add(tokenId);
+    const extracted = extractSessionToken(req);
+    if (extracted?.token) {
+      try {
+        const dotIdx = extracted.token.indexOf('.');
+        if (dotIdx > 0) {
+          const parsed = JSON.parse(
+            Buffer.from(extracted.token.slice(0, dotIdx), 'base64url').toString('utf8'),
+          ) as {jti?: string};
+          if (typeof parsed.jti === 'string' && parsed.jti) {
+            revokedTokenIds.add(parsed.jti);
+          }
+        }
+      } catch {
+        // Ignore malformed token on logout
+      }
     }
+    clearSessionCookie(req, res);
     res.json({ok: true});
   });
 
-  // Save site videos & copy (Admin only)
-  app.put('/api/admin/site-data', requireAdmin, (req, res) => {
+  // Save site videos, theme, links, contact Gmail, & copy (Admin only — persisted in Firestore + local cache)
+  app.put('/api/admin/site-data', requireAdmin, async (req, res) => {
     const body = req.body as Record<string, unknown> | undefined;
-    const current = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
+    const headerIdToken =
+      typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+
+    let current: StoredSiteOverrides = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
+    if (headerIdToken) {
+      try {
+        const remote = await firestoreGet('site_config/main', headerIdToken);
+        if (remote.exists && remote.data) {
+          current = {...current, ...(remote.data as StoredSiteOverrides)};
+        }
+      } catch {
+        // Use current local fallback if remote read fails
+      }
+    }
+
     const updated: StoredSiteOverrides = {...current};
 
     if (Array.isArray(body?.videoSlots)) {
@@ -768,6 +1839,48 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
         };
       });
       updated.videoSlots = sanitizedSlots;
+    }
+
+    if (Array.isArray(body?.calligraphyWorks)) {
+      updated.calligraphyWorks = body.calligraphyWorks.slice(0, 24).map((raw, idx) => {
+        const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+        const style =
+          typeof item.style === 'string' && VALID_CALLIGRAPHY_STYLES.has(item.style.trim())
+            ? item.style.trim()
+            : 'Thuluth';
+        return {
+          id:
+            typeof item.id === 'string' && item.id.trim()
+              ? item.id.trim().slice(0, 64)
+              : `cal-${idx + 1}`,
+          title:
+            typeof item.title === 'string' && item.title.trim()
+              ? item.title.trim().slice(0, 120)
+              : 'Calligraphy Study',
+          arabicPhrase:
+            typeof item.arabicPhrase === 'string' ? item.arabicPhrase.trim().slice(0, 240) : '',
+          translation:
+            typeof item.translation === 'string' ? item.translation.trim().slice(0, 320) : '',
+          style,
+          medium:
+            typeof item.medium === 'string' && item.medium.trim()
+              ? item.medium.trim().slice(0, 140)
+              : 'Reed Qalam & Ink',
+          year:
+            typeof item.year === 'string' && item.year.trim()
+              ? item.year.trim().slice(0, 16)
+              : '2025',
+          dimensions:
+            typeof item.dimensions === 'string' && item.dimensions.trim()
+              ? item.dimensions.trim().slice(0, 48)
+              : '45 × 60 cm',
+          imageUrl:
+            sanitizeMediaUrl(item.imageUrl) ||
+            '/src/assets/images/calligraphy_thuluth_gold_1796102308846.jpg',
+          description:
+            typeof item.description === 'string' ? item.description.trim().slice(0, 420) : '',
+        };
+      });
     }
 
     if (typeof body?.heroIntro === 'string') {
@@ -903,6 +2016,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
         mouseEffects: typeof f.mouseEffects === 'boolean' ? f.mouseEffects : true,
         showAbout: typeof f.showAbout === 'boolean' ? f.showAbout : true,
         showMission: typeof f.showMission === 'boolean' ? f.showMission : true,
+        showGallery: typeof f.showGallery === 'boolean' ? f.showGallery : true,
         showVideos: typeof f.showVideos === 'boolean' ? f.showVideos : true,
         showContact: typeof f.showContact === 'boolean' ? f.showContact : true,
         showSocial: typeof f.showSocial === 'boolean' ? f.showSocial : true,
@@ -959,14 +2073,72 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
     }
 
     writeJsonFile(paths.dataDir, paths.siteFile, updated);
-    res.json(toPublicSiteData(updated));
+
+    const publicPayload = toPublicSiteData(updated);
+    if (headerIdToken) {
+      const firestoreFields: Record<string, unknown> = {
+        ...publicPayload,
+        themeId:
+          typeof publicPayload.themeId === 'string' && VALID_THEMES.has(publicPayload.themeId)
+            ? publicPayload.themeId
+            : 'gold-obsidian',
+        publicName:
+          typeof publicPayload.publicName === 'string' && publicPayload.publicName.length >= 2
+            ? publicPayload.publicName
+            : 'Hafiz Muhamed Farhan',
+        publicEmail:
+          typeof publicPayload.publicEmail === 'string' && publicPayload.publicEmail.length >= 5
+            ? publicPayload.publicEmail
+            : 'farhanart282@gmail.com',
+      };
+      try {
+        await firestoreCommit(
+          [
+            {
+              docPath: 'site_config/main',
+              fields: firestoreFields,
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          headerIdToken,
+        );
+      } catch (err) {
+        console.error('Failed saving site_config/main to Firestore:', err);
+        res.status(502).json({
+          error: 'Could not save site changes to persistent database. Please try again.',
+        });
+        return;
+      }
+    }
+
+    appendActivityLog(paths.dataDir, paths.analyticsFile, {
+      type: 'content',
+      action: 'Published site changes',
+      detail: `Theme: ${updated.themeId || 'gold-obsidian'} · Locked: ${Boolean(updated.siteLock?.enabled)}`,
+    });
+
+    res.json(publicPayload);
   });
 
-  // Reset overrides (Admin only)
-  app.delete('/api/admin/site-data', requireAdmin, (_req, res) => {
+  // Reset website content overrides only (Admin only; NEVER resets admin account or setupComplete!)
+  app.delete('/api/admin/site-data', requireAdmin, async (req, res) => {
     if (fs.existsSync(paths.siteFile)) {
       fs.unlinkSync(paths.siteFile);
     }
+    const headerIdToken =
+      typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
+    if (headerIdToken) {
+      try {
+        await firestoreDelete('site_config/main', headerIdToken);
+      } catch {
+        // Ignore if already absent
+      }
+    }
+    appendActivityLog(paths.dataDir, paths.analyticsFile, {
+      type: 'settings',
+      action: 'Reset website overrides',
+      detail: 'Restored default portfolio configuration',
+    });
     res.json({ok: true});
   });
 
@@ -997,7 +2169,326 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
     res.json({inquiries: next});
   });
 
-  // Contact form submission
+  // --- Admin Users & Permissions Management ---
+  app.get('/api/admin/users', requireAdmin, (_req, res) => {
+    const users = getManagedUsers(paths.usersFile, paths.dataDir);
+    res.json({users});
+  });
+
+  app.post('/api/admin/users', requireAdmin, (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 80) : '';
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase().slice(0, 254) : '';
+    const rawRole = typeof body?.role === 'string' ? body.role.trim() : 'editor';
+    const role: AdminUserRole =
+      rawRole === 'admin' || rawRole === 'editor' || rawRole === 'moderator' || rawRole === 'viewer'
+        ? rawRole
+        : 'editor';
+    const status: AdminUserStatus = body?.status === 'suspended' ? 'suspended' : 'active';
+
+    if (name.length < 2) {
+      res.status(400).json({error: 'User name must be at least 2 characters.'});
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({error: 'Please enter a valid email address.'});
+      return;
+    }
+
+    const users = getManagedUsers(paths.usersFile, paths.dataDir);
+    if (users.some((u) => u.email.toLowerCase() === email)) {
+      res.status(409).json({error: 'A user with this email already exists.'});
+      return;
+    }
+
+    const rawPerms =
+      body?.permissions && typeof body.permissions === 'object' && !Array.isArray(body.permissions)
+        ? (body.permissions as Record<string, unknown>)
+        : null;
+    const defaultPerms = getDefaultPermissionsForRole(role);
+    const permissions: ManagedPermissions = rawPerms
+      ? {
+          manageContent: typeof rawPerms.manageContent === 'boolean' ? rawPerms.manageContent : defaultPerms.manageContent,
+          manageMedia: typeof rawPerms.manageMedia === 'boolean' ? rawPerms.manageMedia : defaultPerms.manageMedia,
+          manageLinks: typeof rawPerms.manageLinks === 'boolean' ? rawPerms.manageLinks : defaultPerms.manageLinks,
+          manageSettings: typeof rawPerms.manageSettings === 'boolean' ? rawPerms.manageSettings : defaultPerms.manageSettings,
+          manageUsers: typeof rawPerms.manageUsers === 'boolean' ? rawPerms.manageUsers : defaultPerms.manageUsers,
+          viewAnalytics: typeof rawPerms.viewAnalytics === 'boolean' ? rawPerms.viewAnalytics : defaultPerms.viewAnalytics,
+          manageInquiries: typeof rawPerms.manageInquiries === 'boolean' ? rawPerms.manageInquiries : defaultPerms.manageInquiries,
+        }
+      : defaultPerms;
+
+    const now = new Date().toISOString();
+    const created: ManagedUserRecord = {
+      id: `usr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      name,
+      email,
+      role,
+      status,
+      permissions,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const next = [created, ...users];
+    writeJsonFile(paths.dataDir, paths.usersFile, next);
+    appendActivityLog(paths.dataDir, paths.analyticsFile, {
+      type: 'users',
+      action: 'Added user',
+      detail: `${name} (${email}) · Role: ${role}`,
+    });
+    res.status(201).json({user: created, users: next});
+  });
+
+  app.patch('/api/admin/users/:id', requireAdmin, (req, res) => {
+    const targetId = String(req.params.id || '').trim();
+    const body = req.body as Record<string, unknown> | undefined;
+    const users = getManagedUsers(paths.usersFile, paths.dataDir);
+    const target = users.find((u) => u.id === targetId);
+    if (!target) {
+      res.status(404).json({error: 'User not found.'});
+      return;
+    }
+
+    const nextName =
+      typeof body?.name === 'string' && body.name.trim().length >= 2
+        ? body.name.trim().slice(0, 80)
+        : target.name;
+    const rawRole = typeof body?.role === 'string' ? body.role.trim() : target.role;
+    const nextRole: AdminUserRole =
+      rawRole === 'admin' || rawRole === 'editor' || rawRole === 'moderator' || rawRole === 'viewer'
+        ? rawRole
+        : target.role;
+    const nextStatus: AdminUserStatus =
+      body?.status === 'suspended' ? 'suspended' : body?.status === 'active' ? 'active' : target.status;
+
+    if (target.isPrimary && (nextRole !== 'admin' || nextStatus !== 'active')) {
+      res.status(400).json({error: 'Primary administrator cannot be downgraded or suspended.'});
+      return;
+    }
+
+    const rawPerms =
+      body?.permissions && typeof body.permissions === 'object' && !Array.isArray(body.permissions)
+        ? (body.permissions as Record<string, unknown>)
+        : null;
+    const nextPerms: ManagedPermissions = target.isPrimary
+      ? getDefaultPermissionsForRole('admin')
+      : rawPerms
+        ? {
+            manageContent: typeof rawPerms.manageContent === 'boolean' ? rawPerms.manageContent : target.permissions.manageContent,
+            manageMedia: typeof rawPerms.manageMedia === 'boolean' ? rawPerms.manageMedia : target.permissions.manageMedia,
+            manageLinks: typeof rawPerms.manageLinks === 'boolean' ? rawPerms.manageLinks : target.permissions.manageLinks,
+            manageSettings: typeof rawPerms.manageSettings === 'boolean' ? rawPerms.manageSettings : target.permissions.manageSettings,
+            manageUsers: typeof rawPerms.manageUsers === 'boolean' ? rawPerms.manageUsers : target.permissions.manageUsers,
+            viewAnalytics: typeof rawPerms.viewAnalytics === 'boolean' ? rawPerms.viewAnalytics : target.permissions.viewAnalytics,
+            manageInquiries: typeof rawPerms.manageInquiries === 'boolean' ? rawPerms.manageInquiries : target.permissions.manageInquiries,
+          }
+        : body?.applyRoleDefaults === true
+          ? getDefaultPermissionsForRole(nextRole)
+          : target.permissions;
+
+    const now = new Date().toISOString();
+    const nextUsers = users.map((u) =>
+      u.id === targetId
+        ? {
+            ...u,
+            name: nextName,
+            role: nextRole,
+            status: nextStatus,
+            permissions: nextPerms,
+            updatedAt: now,
+          }
+        : u,
+    );
+    writeJsonFile(paths.dataDir, paths.usersFile, nextUsers);
+    appendActivityLog(paths.dataDir, paths.analyticsFile, {
+      type: 'users',
+      action: 'Updated user access',
+      detail: `${nextName} · Role: ${nextRole} · Status: ${nextStatus}`,
+    });
+    res.json({users: nextUsers});
+  });
+
+  app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
+    const targetId = String(req.params.id || '').trim();
+    const users = getManagedUsers(paths.usersFile, paths.dataDir);
+    const target = users.find((u) => u.id === targetId);
+    if (!target) {
+      res.status(404).json({error: 'User not found.'});
+      return;
+    }
+    if (target.isPrimary) {
+      res.status(400).json({error: 'Primary administrator account cannot be deleted.'});
+      return;
+    }
+    const nextUsers = users.filter((u) => u.id !== targetId);
+    writeJsonFile(paths.dataDir, paths.usersFile, nextUsers);
+    appendActivityLog(paths.dataDir, paths.analyticsFile, {
+      type: 'users',
+      action: 'Removed user',
+      detail: `${target.name} (${target.email})`,
+    });
+    res.json({users: nextUsers});
+  });
+
+  // --- Uploaded Media Library Management ---
+  app.get('/api/admin/media', requireAdmin, (_req, res) => {
+    ensureDir(paths.uploadsDir);
+    const storedSite = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
+    const files = fs
+      .readdirSync(paths.uploadsDir)
+      .filter((name) => /^portrait-\d+-[a-f0-9]{16}\.(png|jpg|webp)$/.test(name))
+      .map((name) => {
+        const resolved = path.resolve(paths.uploadsDir, name);
+        const stat = fs.statSync(resolved);
+        const url = `/api/uploads/${name}`;
+        const usedIn: string[] = [];
+        if (storedSite.profilePortrait === url) usedIn.push('Profile Portrait');
+        if (storedSite.aboutArtImage === url) usedIn.push('About Artwork');
+        if (storedSite.missionQuranImage === url) usedIn.push('Mission Backdrop');
+        return {
+          filename: name,
+          url,
+          sizeBytes: stat.size,
+          createdAt: stat.mtime.toISOString(),
+          usedIn,
+        };
+      })
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    res.json({files});
+  });
+
+  app.delete('/api/admin/media/:filename', requireAdmin, (req, res) => {
+    const filename = String(req.params.filename || '').trim();
+    if (!/^portrait-\d+-[a-f0-9]{16}\.(png|jpg|webp)$/.test(filename)) {
+      res.status(400).json({error: 'Invalid media filename.'});
+      return;
+    }
+    const resolved = path.resolve(paths.uploadsDir, filename);
+    if (!resolved.startsWith(paths.uploadsDir + path.sep)) {
+      res.status(400).json({error: 'Invalid media path.'});
+      return;
+    }
+    if (!fs.existsSync(resolved)) {
+      res.status(404).json({error: 'Media file not found.'});
+      return;
+    }
+    fs.unlinkSync(resolved);
+    appendActivityLog(paths.dataDir, paths.analyticsFile, {
+      type: 'media',
+      action: 'Deleted uploaded media',
+      detail: filename,
+    });
+    res.json({ok: true});
+  });
+
+  // --- Website Analytics & Activity Tracking ---
+  app.post('/api/analytics/event', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(contactRateBuckets, `an:${clientIp}`, 60, 5 * 60 * 1000)) {
+      res.status(204).end();
+      return;
+    }
+    const body = req.body as Record<string, unknown> | undefined;
+    const rawType = typeof body?.type === 'string' ? body.type.trim() : '';
+    const allowedTypes = new Set([
+      'pageview',
+      'video_click',
+      'link_click',
+      'language_change',
+      'contact_submit',
+    ]);
+    if (!allowedTypes.has(rawType)) {
+      res.status(400).json({error: 'Invalid analytics event type.'});
+      return;
+    }
+    const rawLabel =
+      typeof body?.label === 'string'
+        ? body.label.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80)
+        : '';
+    try {
+      const data = readAnalytics(paths.analyticsFile);
+      const todayKey = new Date().toISOString().slice(0, 10);
+      if (rawType === 'pageview') {
+        data.totalViews += 1;
+        data.dailyViews[todayKey] = (data.dailyViews[todayKey] || 0) + 1;
+      }
+      data.eventCounts[rawType] = (data.eventCounts[rawType] || 0) + 1;
+      if (rawLabel) {
+        data.topTargets[rawLabel] = (data.topTargets[rawLabel] || 0) + 1;
+      }
+      if (rawType !== 'pageview' && rawLabel) {
+        data.activityLog.unshift({
+          id: `act_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          type: 'visitor',
+          action: rawType.replace('_', ' '),
+          detail: rawLabel,
+          createdAt: new Date().toISOString(),
+        });
+        data.activityLog = data.activityLog.slice(0, 80);
+      }
+      writeJsonFile(paths.dataDir, paths.analyticsFile, data);
+    } catch {
+      // Ignore analytics write failures on read-only containers
+    }
+    res.json({ok: true});
+  });
+
+  app.get('/api/admin/analytics', requireAdmin, (_req, res) => {
+    const data = readAnalytics(paths.analyticsFile);
+    const days: Array<{date: string; views: number}> = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      days.push({date: d, views: data.dailyViews[d] || 0});
+    }
+    const topTargets = Object.entries(data.topTargets)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([label, count]) => ({label, count}));
+    res.json({
+      totalViews: data.totalViews,
+      last7Days: days,
+      eventCounts: data.eventCounts,
+      topTargets,
+      activityLog: data.activityLog,
+    });
+  });
+
+  app.delete('/api/admin/analytics', requireAdmin, (_req, res) => {
+    writeJsonFile(paths.dataDir, paths.analyticsFile, {
+      totalViews: 0,
+      dailyViews: {},
+      eventCounts: {},
+      topTargets: {},
+      activityLog: [
+        {
+          id: `act_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          type: 'settings',
+          action: 'Cleared analytics counters',
+          detail: 'Analytics & activity history reset by administrator',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    } satisfies StoredAnalyticsData);
+    res.json({ok: true});
+  });
+
+  // --- Full Website Data Backup Export (Admin only) ---
+  app.get('/api/admin/export', requireAdmin, (_req, res) => {
+    const siteData = toPublicSiteData(readJsonFile<StoredSiteOverrides>(paths.siteFile, {}));
+    const users = getManagedUsers(paths.usersFile, paths.dataDir);
+    const analytics = readAnalytics(paths.analyticsFile);
+    const inquiries = readJsonFile<InquiryRecord[]>(paths.inquiriesFile, []);
+    res.json({
+      exportedAt: new Date().toISOString(),
+      siteData,
+      users,
+      analytics,
+      inquiriesCount: inquiries.length,
+    });
+  });
+
+  // Contact form submission (sends email if configured + saves inquiry to Firestore & local store)
   app.post('/api/contact', async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(contactRateBuckets, clientIp, 5, 10 * 60 * 1000)) {
@@ -1040,11 +2531,24 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       .split(',')
       .map((item) => item.trim())
       .filter((item) => isValidEmail(item));
-    const storedSite = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
-    const customEmail =
-      typeof storedSite.publicEmail === 'string' && isValidEmail(storedSite.publicEmail)
-        ? storedSite.publicEmail
-        : '';
+
+    let customEmail = '';
+    try {
+      const remoteSite = await firestoreGet('site_config/main');
+      const remoteEmail = remoteSite.data?.publicEmail;
+      if (typeof remoteEmail === 'string' && isValidEmail(remoteEmail)) {
+        customEmail = remoteEmail;
+      }
+    } catch {
+      // Fallback below
+    }
+    if (!customEmail) {
+      const storedSite = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
+      if (typeof storedSite.publicEmail === 'string' && isValidEmail(storedSite.publicEmail)) {
+        customEmail = storedSite.publicEmail;
+      }
+    }
+
     const recipientEmails =
       configuredRecipients.length > 0
         ? configuredRecipients
@@ -1090,10 +2594,10 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       }
     }
 
-    // Save inquiry securely to server-side Admin inbox
+    const inquiryId = `inq_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
     const inquiries = readJsonFile<InquiryRecord[]>(paths.inquiriesFile, []);
     inquiries.unshift({
-      id: crypto.randomUUID(),
+      id: inquiryId,
       fullName,
       email,
       subject,
@@ -1103,6 +2607,27 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       read: false,
     });
     writeJsonFile(paths.dataDir, paths.inquiriesFile, inquiries.slice(0, 100));
+
+    // Persist inquiry in Firestore (rules validate fields, read==false, createdAt==request.time)
+    try {
+      await firestoreCommit([
+        {
+          docPath: `inquiries/${inquiryId}`,
+          existsPrecondition: false,
+          fields: {
+            fullName,
+            email,
+            subject,
+            message,
+            emailDelivered,
+            read: false,
+          },
+          serverTimestampFields: ['createdAt'],
+        },
+      ]);
+    } catch (err) {
+      console.error('Failed saving inquiry to Firestore:', err);
+    }
 
     if (emailDelivered) {
       res.json({delivered: true, savedToAdmin: true, configured: true});

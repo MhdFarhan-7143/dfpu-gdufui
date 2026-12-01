@@ -92,12 +92,38 @@ export function normalizeThemeId(raw: unknown): SiteThemeId {
   return 'gold-obsidian';
 }
 
+const THEME_CACHE_KEY = 'hfz_active_theme';
+
+export function getInitialThemeId(): SiteThemeId {
+  if (typeof document !== 'undefined') {
+    const attr = document.documentElement.dataset.siteTheme;
+    if (attr && attr in SITE_THEMES) {
+      return attr as SiteThemeId;
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const cached = window.localStorage.getItem(THEME_CACHE_KEY);
+      if (cached && cached in SITE_THEMES) {
+        return cached as SiteThemeId;
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+  return 'gold-obsidian';
+}
+
 export function getLiveThemeId(): SiteThemeId {
   if (typeof document === 'undefined') return 'gold-obsidian';
   return normalizeThemeId(document.documentElement.dataset.siteTheme);
 }
 
 export function getLiveThemeRgb(): {accentRgb: string; accentLightRgb: string} {
+  const def = SITE_THEMES[getLiveThemeId()];
+  if (def) {
+    return {accentRgb: def.accentRgb, accentLightRgb: def.accentLightRgb};
+  }
   if (typeof window === 'undefined') {
     return {accentRgb: '212, 175, 55', accentLightRgb: '245, 230, 179'};
   }
@@ -150,6 +176,7 @@ export interface SiteFeatureToggles {
   mouseEffects: boolean;
   showAbout: boolean;
   showMission: boolean;
+  showGallery: boolean;
   showVideos: boolean;
   showContact: boolean;
   showSocial: boolean;
@@ -161,10 +188,40 @@ export const DEFAULT_SITE_FEATURES: SiteFeatureToggles = {
   mouseEffects: true,
   showAbout: true,
   showMission: true,
+  showGallery: true,
   showVideos: true,
   showContact: true,
   showSocial: true,
 };
+
+export type CalligraphyStyle =
+  | 'All'
+  | 'Thuluth'
+  | 'Diwani'
+  | 'Kufic'
+  | 'Naskh'
+  | 'Sunbuli';
+
+export interface CalligraphyWork {
+  id: string;
+  title: string;
+  arabicPhrase: string;
+  translation: string;
+  style: Exclude<CalligraphyStyle, 'All'>;
+  medium: string;
+  year: string;
+  dimensions: string;
+  imageUrl: string;
+  description: string;
+}
+
+export const VALID_CALLIGRAPHY_STYLES: Exclude<CalligraphyStyle, 'All'>[] = [
+  'Thuluth',
+  'Diwani',
+  'Kufic',
+  'Naskh',
+  'Sunbuli',
+];
 
 export const VALID_CUSTOM_LINK_ICONS: CustomLinkIcon[] = [
   'globe',
@@ -179,6 +236,7 @@ export const VALID_CUSTOM_LINK_ICONS: CustomLinkIcon[] = [
 
 export interface SiteOverrides {
   videoSlots: VideoSlot[];
+  calligraphyWorks: CalligraphyWork[];
   heroIntro: string;
   heroSubtitle: string;
   locationText: string;
@@ -200,13 +258,20 @@ export interface SiteOverrides {
   adminShortcut: AdminShortcutConfig;
 }
 
-export function applyThemeToDocument(themeId: SiteThemeId): void {
+export function applyThemeToDocument(themeId: SiteThemeId, persistCache = true): void {
   if (typeof document === 'undefined') return;
   const normalized = normalizeThemeId(themeId);
   if (normalized === 'gold-obsidian') {
     delete document.documentElement.dataset.siteTheme;
   } else {
     document.documentElement.dataset.siteTheme = normalized;
+  }
+  if (persistCache) {
+    try {
+      window.localStorage.setItem(THEME_CACHE_KEY, normalized);
+    } catch {
+      // Ignore storage restrictions
+    }
   }
   window.dispatchEvent(new CustomEvent('site-theme-change', {detail: normalized}));
 }
@@ -241,6 +306,8 @@ export function normalizeSiteFeatures(raw: unknown): SiteFeatureToggles {
     showAbout: typeof obj.showAbout === 'boolean' ? obj.showAbout : DEFAULT_SITE_FEATURES.showAbout,
     showMission:
       typeof obj.showMission === 'boolean' ? obj.showMission : DEFAULT_SITE_FEATURES.showMission,
+    showGallery:
+      typeof obj.showGallery === 'boolean' ? obj.showGallery : DEFAULT_SITE_FEATURES.showGallery,
     showVideos: typeof obj.showVideos === 'boolean' ? obj.showVideos : DEFAULT_SITE_FEATURES.showVideos,
     showContact:
       typeof obj.showContact === 'boolean' ? obj.showContact : DEFAULT_SITE_FEATURES.showContact,
@@ -350,6 +417,132 @@ export const DEFAULT_VIDEO_SLOTS: VideoSlot[] = [
       'Ready for your short-form vertical reflection link from @depthsofislam.',
   },
 ];
+
+export const DEFAULT_CALLIGRAPHY_WORKS: CalligraphyWork[] = [
+  {
+    id: 'cal-thuluth-gold',
+    title: 'Bismillah ar-Rahman ar-Rahim',
+    arabicPhrase: 'بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ',
+    translation: 'In the name of Allah, the Entirely Merciful, the Especially Merciful.',
+    style: 'Thuluth',
+    medium: '24K Gold Leaf & Sumi Ink on Hand-Burnished Ahar Paper',
+    year: '2025',
+    dimensions: '50 × 70 cm',
+    imageUrl: '/src/assets/images/calligraphy_thuluth_gold_1796102308846.jpg',
+    description:
+      'Classical monumental Thuluth composition balancing sweeping ascenders and rhythmic diacritical balance with subtle gold illumination.',
+  },
+  {
+    id: 'cal-diwani-silver',
+    title: 'Wa Huwa Ma‘akum Aynama Kuntum',
+    arabicPhrase: 'وَهُوَ مَعَكُمْ أَيْنَ مَا كُنتُمْ',
+    translation: 'And He is with you wherever you are. (Qur’an 57:4)',
+    style: 'Diwani',
+    medium: 'Metallic Silver Ink on Obsidian Art Board',
+    year: '2025',
+    dimensions: '45 × 60 cm',
+    imageUrl: '/src/assets/images/calligraphy_diwani_silver_1796102309275.jpg',
+    description:
+      'Fluid, interlocking Diwani Jali strokes crafted with hand-cut bamboo qalam in luminous silver on deep obsidian textured ground.',
+  },
+  {
+    id: 'cal-kufic-geometric',
+    title: 'SubhanAllahi wa Bihamdihi',
+    arabicPhrase: 'سُبْحَانَ اللَّهِ وَبِحَمْدِهِ',
+    translation: 'Glory be to Allah and praise Him.',
+    style: 'Kufic',
+    medium: 'Architectural Square Kufic · Burnished Gold & Matte Obsidian',
+    year: '2024',
+    dimensions: '60 × 60 cm',
+    imageUrl: '/src/assets/images/calligraphy_kufic_geometric_1796102309797.jpg',
+    description:
+      'Geometric Kufic tessellation built around an eight-fold Khatam proportion grid, bridging architectural precision with sacred dhikr.',
+  },
+  {
+    id: 'cal-naskh-manuscript',
+    title: 'Al-Hamdulillahi Rabbil-‘Alamin',
+    arabicPhrase: 'الْحَمْدُ لِلَّهِ رَبِّ الْعَالَمِينَ',
+    translation: 'All praise is due to Allah, Lord of all the worlds. (Qur’an 1:2)',
+    style: 'Naskh',
+    medium: 'Hand-Cut Reed Qalam, Traditional Walnut Ink & Gold Rule',
+    year: '2024',
+    dimensions: '40 × 55 cm',
+    imageUrl: '/src/assets/images/calligraphy_naskh_manuscript_1796102310961.jpg',
+    description:
+      'Crisp classical Naskh manuscript study honoring timeless Qur’anic legibility, measured vowel balance, and fine illuminated margins.',
+  },
+  {
+    id: 'cal-sunbuli-emerald',
+    title: 'Fabi-Ayyi Ala-i Rabbikuma Tukadhdhiban',
+    arabicPhrase: 'فَبِأَيِّ آلَاءِ رَبِّكُمَا تُكَذِّبَانِ',
+    translation: 'So which of the favors of your Lord would you deny? (Qur’an 55:13)',
+    style: 'Sunbuli',
+    medium: 'Emerald Verdigris & Gold Pigment on Dyed Dark Parchment',
+    year: '2025',
+    dimensions: '50 × 65 cm',
+    imageUrl: '/src/assets/images/calligraphy_sunbuli_emerald_1796102311212.jpg',
+    description:
+      'Flowing Sunbuli composition featuring organic ear-of-wheat terminals and emerald botanical scrollwork framing Surah Ar-Rahman.',
+  },
+  {
+    id: 'cal-qalam-study',
+    title: 'Nun wal-Qalami wa Ma Yasturun',
+    arabicPhrase: 'ن ۚ وَالْقَلَمِ وَمَا يَسْطُرُونَ',
+    translation: 'Nun. By the pen and what they inscribe. (Qur’an 68:1)',
+    style: 'Thuluth',
+    medium: 'Reed Qalam Study on Dark Mineral Slate',
+    year: '2024',
+    dimensions: '42 × 58 cm',
+    imageUrl: '/src/assets/images/hfz_work_calligraphy_1795795539759.jpg',
+    description:
+      'Studio qalam proportion exercise exploring classical dot measurement, ink flow, and sacred geometry compass arcs.',
+  },
+];
+
+export function normalizeCalligraphyWorks(raw: unknown): CalligraphyWork[] {
+  if (!Array.isArray(raw) || raw.length === 0) return DEFAULT_CALLIGRAPHY_WORKS;
+  return raw.slice(0, 24).map((item, idx) => {
+    const obj = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const rawStyle = typeof obj.style === 'string' ? obj.style.trim() : 'Thuluth';
+    const style: Exclude<CalligraphyStyle, 'All'> = VALID_CALLIGRAPHY_STYLES.includes(
+      rawStyle as Exclude<CalligraphyStyle, 'All'>,
+    )
+      ? (rawStyle as Exclude<CalligraphyStyle, 'All'>)
+      : 'Thuluth';
+    const imageUrl =
+      sanitizeMediaUrl(obj.imageUrl) || DEFAULT_CALLIGRAPHY_WORKS[0].imageUrl;
+    return {
+      id:
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim().slice(0, 64)
+          : `cal-${idx + 1}`,
+      title:
+        typeof obj.title === 'string' && obj.title.trim()
+          ? obj.title.trim().slice(0, 120)
+          : 'Calligraphy Study',
+      arabicPhrase:
+        typeof obj.arabicPhrase === 'string' ? obj.arabicPhrase.trim().slice(0, 240) : '',
+      translation:
+        typeof obj.translation === 'string' ? obj.translation.trim().slice(0, 320) : '',
+      style,
+      medium:
+        typeof obj.medium === 'string' && obj.medium.trim()
+          ? obj.medium.trim().slice(0, 140)
+          : 'Reed Qalam & Ink',
+      year:
+        typeof obj.year === 'string' && obj.year.trim()
+          ? obj.year.trim().slice(0, 16)
+          : '2025',
+      dimensions:
+        typeof obj.dimensions === 'string' && obj.dimensions.trim()
+          ? obj.dimensions.trim().slice(0, 48)
+          : '45 × 60 cm',
+      imageUrl,
+      description:
+        typeof obj.description === 'string' ? obj.description.trim().slice(0, 420) : '',
+    };
+  });
+}
 
 export function extractYouTubeId(url: string): string | null {
   if (!url) return null;

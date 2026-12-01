@@ -70,6 +70,16 @@
         ]
       }
     </script>
+    <script>
+      (function () {
+        try {
+          var t = window.localStorage.getItem('hfz_active_theme');
+          if (t === 'silver-black' || t === 'emerald-obsidian' || t === 'bronze-obsidian') {
+            document.documentElement.dataset.siteTheme = t;
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-[var(--bg-page)] text-[var(--text-page)] antialiased selection:bg-accent selection:text-[#050505]">
     <div id="root"></div>

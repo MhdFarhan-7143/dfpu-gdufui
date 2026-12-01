@@ -87,6 +87,13 @@ export function Footer({
                   </a>
                 </li>
               )}
+              {features.showGallery && (
+                <li>
+                  <a href="#gallery" className="hover:text-accent transition-colors">
+                    Calligraphy Gallery
+                  </a>
+                </li>
+              )}
               {features.showVideos && (
                 <li>
                   <a href="#videos" className="hover:text-accent transition-colors">

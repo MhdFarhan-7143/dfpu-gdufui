@@ -19,13 +19,14 @@ export function Header({
     {label: t.nav.home, href: '#home', id: 'home', visible: true},
     {label: t.nav.about, href: '#about', id: 'about', visible: features.showAbout},
     {label: t.nav.mission, href: '#mission', id: 'mission', visible: features.showMission},
+    {label: 'Calligraphy', href: '#gallery', id: 'gallery', visible: features.showGallery},
     {label: t.nav.videos, href: '#videos', id: 'videos', visible: features.showVideos},
     {label: t.nav.social, href: '#social', id: 'social', visible: features.showSocial},
     {label: t.nav.contact, href: '#contact', id: 'contact', visible: features.showContact},
   ].filter((item) => item.visible);
 
   useEffect(() => {
-    const sections = ['home', 'about', 'mission', 'videos', 'social', 'contact']
+    const sections = ['home', 'about', 'mission', 'gallery', 'videos', 'social', 'contact']
       .map((id) => document.getElementById(id))
       .filter((el): el is HTMLElement => Boolean(el));
     if (sections.length === 0) return;

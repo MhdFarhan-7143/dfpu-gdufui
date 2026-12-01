@@ -1,13 +1,21 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Activity,
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  BarChart3,
   Check,
+  CheckCircle2,
+  Copy,
+  Database,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
   FileText,
+  FolderOpen,
   Globe,
   Image as ImageIcon,
   Inbox,
@@ -19,8 +27,11 @@ import {
   LogOut,
   Mail,
   MailOpen,
+  Menu,
   Palette,
+  PenTool,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
   Search,
@@ -31,15 +42,21 @@ import {
   Unlock,
   Upload,
   User,
+  UserPlus,
+  Users,
   Video,
+  X,
 } from 'lucide-react';
+import type {User as FirebaseUser} from 'firebase/auth';
 import {
   DEFAULT_ADMIN_SHORTCUT,
+  DEFAULT_CALLIGRAPHY_WORKS,
   DEFAULT_SITE_FEATURES,
   DEFAULT_SITE_LOCK,
   DEFAULT_VIDEO_SLOTS,
   SITE_INFO,
   SITE_THEMES,
+  VALID_CALLIGRAPHY_STYLES,
   VALID_CUSTOM_LINK_ICONS,
   applyThemeToDocument,
   buildGmailComposeUrl,
@@ -47,6 +64,7 @@ import {
   formatAdminShortcut,
   getYouTubeThumbnail,
   normalizeAdminShortcut,
+  normalizeCalligraphyWorks,
   normalizeCustomLinks,
   normalizeSiteFeatures,
   normalizeSiteLock,
@@ -54,6 +72,8 @@ import {
   safeExternalUrl,
   sanitizeMediaUrl,
   type AdminShortcutConfig,
+  type CalligraphyStyle,
+  type CalligraphyWork,
   type CustomLinkIcon,
   type CustomLinkItem,
   type SiteFeatureToggles,
@@ -63,6 +83,16 @@ import {
   type VideoCategory,
   type VideoSlot,
 } from '../data/siteContent';
+import {
+  ADMIN_OWNER_EMAIL,
+  deleteInquiryFromFirestore,
+  fetchInquiriesFromFirestore,
+  isVerifiedOwnerUser,
+  signInAdminWithGoogle,
+  signOutAdminGoogle,
+  subscribeAdminAuthState,
+  updateInquiryReadInFirestore,
+} from '../lib/firebase';
 import {KhatamMedallion} from './IslamicPattern';
 import {ResilientImage} from './ResilientImage';
 
@@ -79,6 +109,110 @@ interface InquiryRecord {
   read?: boolean;
 }
 
+type AdminUserRole = 'admin' | 'editor' | 'moderator' | 'viewer';
+type AdminUserStatus = 'active' | 'suspended';
+
+interface ManagedPermissions {
+  manageContent: boolean;
+  manageMedia: boolean;
+  manageLinks: boolean;
+  manageSettings: boolean;
+  manageUsers: boolean;
+  viewAnalytics: boolean;
+  manageInquiries: boolean;
+}
+
+interface ManagedUserRecord {
+  id: string;
+  name: string;
+  email: string;
+  role: AdminUserRole;
+  status: AdminUserStatus;
+  permissions: ManagedPermissions;
+  isPrimary?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface MediaFileRecord {
+  filename: string;
+  url: string;
+  sizeBytes: number;
+  createdAt: string;
+  usedIn: string[];
+}
+
+interface ActivityLogEntry {
+  id: string;
+  type: 'auth' | 'content' | 'media' | 'users' | 'settings' | 'visitor';
+  action: string;
+  detail: string;
+  createdAt: string;
+}
+
+interface AnalyticsSummary {
+  totalViews: number;
+  last7Days: Array<{date: string; views: number}>;
+  eventCounts: Record<string, number>;
+  topTargets: Array<{label: string; count: number}>;
+  activityLog: ActivityLogEntry[];
+}
+
+const PERMISSION_LABELS: Array<{key: keyof ManagedPermissions; label: string}> = [
+  {key: 'manageContent', label: 'Pages & Content'},
+  {key: 'manageMedia', label: 'Media & Files'},
+  {key: 'manageLinks', label: 'Links & Channels'},
+  {key: 'manageSettings', label: 'Site Settings'},
+  {key: 'manageUsers', label: 'Users & Access'},
+  {key: 'viewAnalytics', label: 'Analytics'},
+  {key: 'manageInquiries', label: 'Inquiries Inbox'},
+];
+
+function defaultPermissionsForRole(role: AdminUserRole): ManagedPermissions {
+  if (role === 'admin') {
+    return {
+      manageContent: true,
+      manageMedia: true,
+      manageLinks: true,
+      manageSettings: true,
+      manageUsers: true,
+      viewAnalytics: true,
+      manageInquiries: true,
+    };
+  }
+  if (role === 'editor') {
+    return {
+      manageContent: true,
+      manageMedia: true,
+      manageLinks: true,
+      manageSettings: false,
+      manageUsers: false,
+      viewAnalytics: true,
+      manageInquiries: false,
+    };
+  }
+  if (role === 'moderator') {
+    return {
+      manageContent: false,
+      manageMedia: false,
+      manageLinks: false,
+      manageSettings: false,
+      manageUsers: false,
+      viewAnalytics: true,
+      manageInquiries: true,
+    };
+  }
+  return {
+    manageContent: false,
+    manageMedia: false,
+    manageLinks: false,
+    manageSettings: false,
+    manageUsers: false,
+    viewAnalytics: true,
+    manageInquiries: false,
+  };
+}
+
 interface AdminPortalProps {
   currentSite: SiteOverrides;
   onSiteUpdated: (next: SiteOverrides) => void;
@@ -87,10 +221,13 @@ interface AdminPortalProps {
 
 type PortalTab =
   | 'overview'
-  | 'appearance'
-  | 'links'
+  | 'users'
   | 'content'
+  | 'media'
   | 'videos'
+  | 'links'
+  | 'appearance'
+  | 'analytics'
   | 'inquiries'
   | 'settings';
 
@@ -143,6 +280,11 @@ const FEATURE_CONTROLS: Array<{
     description: "Displays your Qur'an & Hadith mission statement and atmospheric backdrop.",
   },
   {
+    key: 'showGallery',
+    label: 'Arabic Calligraphy Gallery',
+    description: 'Displays your curated Arabic calligraphy plates with script filters & lightbox.',
+  },
+  {
     key: 'showVideos',
     label: 'Videos & Excerpts Section',
     description: 'Displays your YouTube categories, playable modal cards, and channel links.',
@@ -169,30 +311,82 @@ async function safeReadJson<T>(res: Response): Promise<{data: T | null; rawText:
   }
 }
 
+function evaluatePasswordStrength(pwd: string): {
+  score: number;
+  label: string;
+  barClass: string;
+  textClass: string;
+} {
+  if (!pwd) {
+    return {score: 0, label: 'Enter a password', barClass: 'bg-white/10', textClass: 'text-[#B5AFA2]'};
+  }
+  if (pwd.length < 8) {
+    return {
+      score: 1,
+      label: 'Too short (minimum 8 characters)',
+      barClass: 'bg-red-400',
+      textClass: 'text-red-400',
+    };
+  }
+  let points = 1;
+  if (pwd.length >= 12) points += 1;
+  if (/[a-z]/.test(pwd) && /[A-Z]/.test(pwd)) points += 1;
+  if (/\d/.test(pwd)) points += 1;
+  if (/[^A-Za-z0-9]/.test(pwd)) points += 1;
+
+  if (points <= 2) {
+    return {score: 2, label: 'Fair', barClass: 'bg-amber-400', textClass: 'text-amber-300'};
+  }
+  if (points === 3) {
+    return {score: 3, label: 'Good', barClass: 'bg-[#D4AF37]', textClass: 'text-accent'};
+  }
+  return {score: 4, label: 'Strong', barClass: 'bg-emerald-400', textClass: 'text-emerald-300'};
+}
+
+function mapFirebaseAuthError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Domain "${host}" is not yet authorized for Google Sign-In. Add it in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+  }
+  if (raw.includes('auth/popup-closed-by-user')) {
+    return 'Google sign-in popup was closed before completing verification.';
+  }
+  if (raw.includes('auth/popup-blocked')) {
+    return 'Browser blocked the sign-in popup. Allow popups for this site and try again.';
+  }
+  return raw || 'Google verification failed. Please try again.';
+}
+
 export function AdminPortal({
   currentSite,
   onSiteUpdated,
   onExitPortal,
 }: AdminPortalProps) {
-  // Bearer token stays strictly in React memory (never localStorage)
+  // Session state uses server-issued HttpOnly cookie (credentials: 'include') + in-memory Bearer backup (never localStorage)
+  const [sessionActive, setSessionActive] = useState(false);
   const [token, setToken] = useState<string | null>(null);
-  const [needsSetup, setNeedsSetup] = useState(false);
-  const [envConfigured, setEnvConfigured] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [googleBusy, setGoogleBusy] = useState(false);
+
   const [emailConfigured, setEmailConfigured] = useState(false);
-  const [vercelEphemeral, setVercelEphemeral] = useState(false);
   const [statusLoading, setStatusLoading] = useState(true);
   const [statusError, setStatusError] = useState('');
   const [statusRetryCount, setStatusRetryCount] = useState(0);
 
   const [passcode, setPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [showGatePass, setShowGatePass] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const [activeTab, setActiveTab] = useState<PortalTab>('overview');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   // Content & Profile drafts
   const [draftVideos, setDraftVideos] = useState<VideoSlot[]>(currentSite.videoSlots);
+  const [draftGalleryWorks, setDraftGalleryWorks] = useState<CalligraphyWork[]>(
+    normalizeCalligraphyWorks(currentSite.calligraphyWorks),
+  );
   const [draftPublicName, setDraftPublicName] = useState(currentSite.publicName);
   const [draftHeroSubtitle, setDraftHeroSubtitle] = useState(currentSite.heroSubtitle);
   const [draftLocationText, setDraftLocationText] = useState(currentSite.locationText);
@@ -253,13 +447,55 @@ export function AdminPortal({
   const [inquiriesLoading, setInquiriesLoading] = useState(false);
   const [inquirySearch, setInquirySearch] = useState('');
 
-  // Change admin passcode state
+  // Change admin password state (Settings)
   const [currentPassInput, setCurrentPassInput] = useState('');
   const [newPassInput, setNewPassInput] = useState('');
+  const [confirmNewPassInput, setConfirmNewPassInput] = useState('');
+  const [showCurPass, setShowCurPass] = useState(false);
+  const [showNewPass, setShowNewPass] = useState(false);
+  const [showConfirmNewPass, setShowConfirmNewPass] = useState(false);
+  const [passChangeSubmitting, setPassChangeSubmitting] = useState(false);
   const [passChangeMsg, setPassChangeMsg] = useState('');
+  const [passChangeIsError, setPassChangeIsError] = useState(false);
+
+  // Users & Permissions management state
+  const [managedUsers, setManagedUsers] = useState<ManagedUserRecord[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | AdminUserRole>('all');
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserRole, setNewUserRole] = useState<AdminUserRole>('editor');
+  const [newUserPerms, setNewUserPerms] = useState<ManagedPermissions>(() =>
+    defaultPermissionsForRole('editor'),
+  );
+  const [userFeedback, setUserFeedback] = useState('');
+  const [userIsError, setUserIsError] = useState(false);
+  const [userSaving, setUserSaving] = useState(false);
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+
+  // Media Library management state
+  const [mediaFiles, setMediaFiles] = useState<MediaFileRecord[]>([]);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaUploading, setMediaUploading] = useState(false);
+  const [mediaLibFeedback, setMediaLibFeedback] = useState('');
+  const [copiedMediaUrl, setCopiedMediaUrl] = useState('');
+  const libraryUploadRef = useRef<HTMLInputElement | null>(null);
+
+  // Analytics & Activity state
+  const [analyticsData, setAnalyticsData] = useState<AnalyticsSummary | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [activityFilter, setActivityFilter] = useState<string>('all');
+
+  // Website Data import/export state
+  const [dataImportText, setDataImportText] = useState('');
+  const [dataFeedback, setDataFeedback] = useState('');
+  const [dataIsError, setDataIsError] = useState(false);
+  const [cloudVerifyFeedback, setCloudVerifyFeedback] = useState('');
 
   useEffect(() => {
     setDraftVideos(currentSite.videoSlots);
+    setDraftGalleryWorks(normalizeCalligraphyWorks(currentSite.calligraphyWorks));
     setDraftPublicName(currentSite.publicName);
     setDraftHeroSubtitle(currentSite.heroSubtitle);
     setDraftLocationText(currentSite.locationText);
@@ -282,40 +518,105 @@ export function AdminPortal({
   }, [currentSite]);
 
   useEffect(() => {
+    const unsubscribe = subscribeAdminAuthState((user) => {
+      setFirebaseUser(user);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const getOwnerIdToken = async (forceRefresh = false): Promise<string> => {
+    if (!firebaseUser || !isVerifiedOwnerUser(firebaseUser)) return '';
+    return firebaseUser.getIdToken(forceRefresh).catch(() => '');
+  };
+
+  const adminFetch = async (
+    url: string,
+    init: {
+      method?: string;
+      body?: unknown;
+      includeJson?: boolean;
+      forceRefreshIdToken?: boolean;
+    } = {},
+  ): Promise<Response> => {
+    const buildHeaders = async (forceRefresh: boolean): Promise<Record<string, string>> => {
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (init.includeJson) headers['Content-Type'] = 'application/json';
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const idToken = await getOwnerIdToken(forceRefresh);
+      if (idToken) headers['X-Firebase-Token'] = idToken;
+      return headers;
+    };
+
+    let res = await fetch(url, {
+      method: init.method || 'GET',
+      credentials: 'include',
+      headers: await buildHeaders(Boolean(init.forceRefreshIdToken)),
+      ...(init.body !== undefined ? {body: JSON.stringify(init.body)} : {}),
+    });
+
+    if (
+      res.status === 401 &&
+      !init.forceRefreshIdToken &&
+      firebaseUser &&
+      isVerifiedOwnerUser(firebaseUser)
+    ) {
+      const errData = (await res
+        .clone()
+        .json()
+        .catch(() => ({}))) as {error?: string};
+      if (errData?.error?.toLowerCase().includes('google verification')) {
+        res = await fetch(url, {
+          method: init.method || 'GET',
+          credentials: 'include',
+          headers: await buildHeaders(true),
+          ...(init.body !== undefined ? {body: JSON.stringify(init.body)} : {}),
+        });
+      }
+    }
+
+    return res;
+  };
+
+  useEffect(() => {
     let cancelled = false;
     setStatusLoading(true);
     setStatusError('');
-    fetch('/api/admin/status', {
-      headers: token ? {Authorization: `Bearer ${token}`} : undefined,
-      cache: 'no-store',
-    })
-      .then(async (res) => {
+
+    (async () => {
+      try {
+        const headers: Record<string, string> = {
+          'X-Requested-With': 'XMLHttpRequest',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        if (firebaseUser && isVerifiedOwnerUser(firebaseUser)) {
+          const idToken = await firebaseUser.getIdToken().catch(() => '');
+          if (idToken) headers['X-Firebase-Token'] = idToken;
+        }
+
+        const res = await fetch('/api/admin/status', {
+          credentials: 'include',
+          headers,
+          cache: 'no-store',
+        });
         const {data} = await safeReadJson<{
-          envConfigured?: boolean;
-          needsSetup?: boolean;
           authenticated?: boolean;
           emailConfigured?: boolean;
-          vercelEphemeral?: boolean;
           error?: string;
         }>(res);
         if (!res.ok || !data) {
           throw new Error(data?.error || `Server returned HTTP ${res.status}`);
         }
-        return data;
-      })
-      .then((data) => {
         if (cancelled) return;
         setAuthError('');
         setStatusError('');
-        setEnvConfigured(Boolean(data.envConfigured));
-        setNeedsSetup(Boolean(data.needsSetup));
         setEmailConfigured(Boolean(data.emailConfigured));
-        setVercelEphemeral(Boolean(data.vercelEphemeral));
+        setSessionActive(Boolean(data.authenticated));
         if (!data.authenticated && token) {
           setToken(null);
         }
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (!cancelled) {
           const msg =
             err instanceof Error && err.message
@@ -323,43 +624,83 @@ export function AdminPortal({
               : 'Unable to reach server admin status.';
           setStatusError(msg);
         }
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setStatusLoading(false);
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [token, statusRetryCount]);
+  }, [statusRetryCount, firebaseUser]);
+
+  const refreshAdminWorkspace = async () => {
+    if (!sessionActive) return;
+    setInquiriesLoading(true);
+    setUsersLoading(true);
+    setMediaLoading(true);
+    setAnalyticsLoading(true);
+
+    try {
+      const [inqApiRes, inqFsRes, usersRes, mediaRes, analyticsRes] = await Promise.allSettled([
+        adminFetch('/api/admin/inquiries').then(async (res) => {
+          if (!res.ok) return [] as InquiryRecord[];
+          const d = (await res.json()) as {inquiries?: InquiryRecord[]};
+          return Array.isArray(d.inquiries) ? d.inquiries : [];
+        }),
+        firebaseUser && isVerifiedOwnerUser(firebaseUser)
+          ? fetchInquiriesFromFirestore()
+          : Promise.resolve([] as InquiryRecord[]),
+        adminFetch('/api/admin/users').then(async (res) => {
+          if (!res.ok) return null;
+          const d = (await res.json()) as {users?: ManagedUserRecord[]};
+          return Array.isArray(d.users) ? d.users : [];
+        }),
+        adminFetch('/api/admin/media').then(async (res) => {
+          if (!res.ok) return null;
+          const d = (await res.json()) as {files?: MediaFileRecord[]};
+          return Array.isArray(d.files) ? d.files : [];
+        }),
+        adminFetch('/api/admin/analytics').then(async (res) => {
+          if (!res.ok) return null;
+          return (await res.json()) as AnalyticsSummary;
+        }),
+      ]);
+
+      const mergedMap = new Map<string, InquiryRecord>();
+      if (inqApiRes.status === 'fulfilled') {
+        for (const item of inqApiRes.value) mergedMap.set(item.id, item);
+      }
+      if (inqFsRes.status === 'fulfilled') {
+        for (const item of inqFsRes.value) mergedMap.set(item.id, item);
+      }
+      setInquiries(
+        Array.from(mergedMap.values()).sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+        ),
+      );
+      if (usersRes.status === 'fulfilled' && usersRes.value) {
+        setManagedUsers(usersRes.value);
+      }
+      if (mediaRes.status === 'fulfilled' && mediaRes.value) {
+        setMediaFiles(mediaRes.value);
+      }
+      if (analyticsRes.status === 'fulfilled' && analyticsRes.value) {
+        setAnalyticsData(analyticsRes.value);
+      }
+    } finally {
+      setInquiriesLoading(false);
+      setUsersLoading(false);
+      setMediaLoading(false);
+      setAnalyticsLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (!token) return;
-    let cancelled = false;
-    setInquiriesLoading(true);
-    fetch('/api/admin/inquiries', {
-      headers: {Authorization: `Bearer ${token}`},
-    })
-      .then((res) => {
-        if (!res.ok) throw new Error('Unauthorized');
-        return res.json();
-      })
-      .then((data: {inquiries?: InquiryRecord[]}) => {
-        if (!cancelled && Array.isArray(data.inquiries)) {
-          setInquiries(data.inquiries);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setInquiries([]);
-      })
-      .finally(() => {
-        if (!cancelled) setInquiriesLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [token]);
+    if (!sessionActive) return;
+    void refreshAdminWorkspace();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionActive, firebaseUser]);
 
   const configuredVideoCount = useMemo(
     () =>
@@ -394,75 +735,55 @@ export function AdminPortal({
     onExitPortal();
   };
 
-  const handleBootstrap = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (passcode.length < 6) {
-      setAuthError('Passcode must be at least 6 characters.');
-      return;
-    }
-    if (passcode !== confirmPasscode) {
-      setAuthError('Passcodes do not match.');
-      return;
-    }
-    setAuthSubmitting(true);
-    setAuthError('');
+  const handleGoogleVerify = async () => {
+    setGoogleBusy(true);
+    setCloudVerifyFeedback('');
     try {
-      const res = await fetch('/api/admin/bootstrap', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({passcode}),
-      });
-      const {data} = await safeReadJson<{token?: string; error?: string}>(res);
-      if (!res.ok || !data?.token) {
-        setAuthError(
-          data?.error ||
-            (res.ok
-              ? 'Server returned an unexpected response.'
-              : `Setup failed (HTTP ${res.status}).`),
-        );
-        return;
-      }
-      setToken(data.token);
-      setNeedsSetup(false);
-      setPasscode('');
-      setConfirmPasscode('');
-    } catch {
-      setAuthError('Could not connect to the admin server. Please check your connection and retry.');
+      await signInAdminWithGoogle();
+      setCloudVerifyFeedback('Google owner account linked for Cloud Firestore sync.');
+      setStatusRetryCount((c) => c + 1);
+    } catch (err) {
+      setCloudVerifyFeedback(mapFirebaseAuthError(err));
     } finally {
-      setAuthSubmitting(false);
+      setGoogleBusy(false);
     }
   };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!passcode) {
-      setAuthError('Please enter your admin passcode.');
+      setAuthError('Please enter the admin password.');
       return;
     }
     setAuthSubmitting(true);
     setAuthError('');
     try {
+      const idToken = await getOwnerIdToken();
       const res = await fetch('/api/admin/login', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({passcode}),
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({passcode, ...(idToken ? {idToken} : {})}),
       });
-      const {data} = await safeReadJson<{token?: string; error?: string}>(res);
-      if (!res.ok || !data?.token) {
-        if (res.status === 409) {
-          setNeedsSetup(true);
-          setStatusRetryCount((c) => c + 1);
-        }
+      const {data} = await safeReadJson<{token?: string; authenticated?: boolean; error?: string}>(
+        res,
+      );
+      if (!res.ok || (!data?.token && !data?.authenticated)) {
         setAuthError(
           data?.error ||
             (res.ok
               ? 'Server returned an unexpected response.'
-              : `Sign in failed (HTTP ${res.status}).`),
+              : `Invalid admin password or login failed (HTTP ${res.status}).`),
         );
         return;
       }
-      setToken(data.token);
+      setToken(data.token || null);
+      setSessionActive(true);
       setPasscode('');
+      setActiveTab('overview');
     } catch {
       setAuthError('Could not reach the admin server. Please check your connection and retry.');
     } finally {
@@ -471,13 +792,15 @@ export function AdminPortal({
   };
 
   const handleLogout = async () => {
-    if (token) {
-      await fetch('/api/admin/logout', {
-        method: 'POST',
-        headers: {Authorization: `Bearer ${token}`},
-      }).catch(() => undefined);
-    }
+    await adminFetch('/api/admin/logout', {method: 'POST'}).catch(() => undefined);
     setToken(null);
+    setSessionActive(false);
+    setMobileNavOpen(false);
+  };
+
+  const handleFullSignOut = async () => {
+    await handleLogout();
+    await signOutAdminGoogle().catch(() => {});
   };
 
   const showFeedback = (message: string, isError = false) => {
@@ -489,7 +812,7 @@ export function AdminPortal({
   };
 
   const handleSaveSite = async () => {
-    if (!token) return;
+    if (!sessionActive) return;
     setSaveFeedback('');
     setSaveIsError(false);
 
@@ -567,14 +890,12 @@ export function AdminPortal({
         message: draftSiteLock.message.trim() || DEFAULT_SITE_LOCK.message,
       };
 
-      const res = await fetch('/api/admin/site-data', {
+      const res = await adminFetch('/api/admin/site-data', {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+        includeJson: true,
+        body: {
           videoSlots: draftVideos,
+          calligraphyWorks: draftGalleryWorks,
           heroIntro: draftHeroIntro,
           heroSubtitle: cleanedSubtitle,
           locationText: cleanedLocation,
@@ -596,12 +917,17 @@ export function AdminPortal({
           ...(clearVisitorPasscode ? {clearSiteLockPasscode: true} : {}),
           features: draftFeatures,
           adminShortcut: normalizedShortcut,
-        }),
+        },
       });
 
       const responseData = (await res.json().catch(() => ({}))) as Partial<SiteOverrides> & {
         error?: string;
       };
+      if (res.status === 401) {
+        setToken(null);
+        setSessionActive(false);
+        return;
+      }
       if (!res.ok) {
         showFeedback(responseData.error || 'Could not save changes. Please sign in again.', true);
         return;
@@ -620,6 +946,7 @@ export function AdminPortal({
 
       const nextSite: SiteOverrides = {
         videoSlots: draftVideos,
+        calligraphyWorks: draftGalleryWorks,
         heroIntro: draftHeroIntro,
         heroSubtitle: cleanedSubtitle,
         locationText: cleanedLocation,
@@ -668,7 +995,7 @@ export function AdminPortal({
   ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !token) return;
+    if (!file || !sessionActive) return;
 
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
       setImageFeedback('Please choose a PNG, JPG, or WebP image file.');
@@ -685,13 +1012,10 @@ export function AdminPortal({
     reader.onload = async () => {
       try {
         const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-        const uploadRes = await fetch('/api/admin/upload-portrait', {
+        const uploadRes = await adminFetch('/api/admin/upload-portrait', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({dataUrl}),
+          includeJson: true,
+          body: {dataUrl},
         });
         const uploadData = (await uploadRes.json()) as {url?: string; error?: string};
         if (!uploadRes.ok || !uploadData.url) {
@@ -703,13 +1027,10 @@ export function AdminPortal({
         if (field === 'aboutArtImage') setDraftAboutArtImage(uploadData.url);
         if (field === 'missionQuranImage') setDraftMissionQuranImage(uploadData.url);
 
-        const saveRes = await fetch('/api/admin/site-data', {
+        const saveRes = await adminFetch('/api/admin/site-data', {
           method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({[field]: uploadData.url}),
+          includeJson: true,
+          body: {[field]: uploadData.url},
         });
         if (saveRes.ok) {
           onSiteUpdated({
@@ -736,11 +1057,11 @@ export function AdminPortal({
 
   const handleSelectTheme = (nextTheme: SiteThemeId) => {
     setDraftThemeId(nextTheme);
-    applyThemeToDocument(nextTheme);
+    applyThemeToDocument(nextTheme, false);
   };
 
   const handleSaveContactGmail = async () => {
-    if (!token) return;
+    if (!sessionActive) return;
     const cleanedEmail = draftPublicEmail.trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanedEmail) || cleanedEmail.length > 254) {
       setGmailIsError(true);
@@ -752,15 +1073,17 @@ export function AdminPortal({
     setGmailFeedback('');
     setGmailIsError(false);
     try {
-      const res = await fetch('/api/admin/site-data', {
+      const res = await adminFetch('/api/admin/site-data', {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({publicEmail: cleanedEmail}),
+        includeJson: true,
+        body: {publicEmail: cleanedEmail},
       });
       const {data} = await safeReadJson<{error?: string}>(res);
+      if (res.status === 401) {
+        setToken(null);
+        setSessionActive(false);
+        return;
+      }
       if (!res.ok) {
         setGmailIsError(true);
         setGmailFeedback(data?.error || 'Could not update Contact Gmail. Please try again.');
@@ -784,18 +1107,15 @@ export function AdminPortal({
   };
 
   const handleSaveShortcut = async (nextShortcut: AdminShortcutConfig) => {
-    if (!token) return;
+    if (!sessionActive) return;
     const normalized = normalizeAdminShortcut(nextShortcut);
     setSaving(true);
     setShortcutFeedback('');
     try {
-      const res = await fetch('/api/admin/site-data', {
+      const res = await adminFetch('/api/admin/site-data', {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({adminShortcut: normalized}),
+        includeJson: true,
+        body: {adminShortcut: normalized},
       });
       const data = (await res.json()) as {error?: string};
       if (!res.ok) {
@@ -848,15 +1168,13 @@ export function AdminPortal({
   };
 
   const handleResetDefaults = async () => {
-    if (!token) return;
+    if (!sessionActive) return;
     setSaving(true);
     try {
-      await fetch('/api/admin/site-data', {
-        method: 'DELETE',
-        headers: {Authorization: `Bearer ${token}`},
-      });
+      await adminFetch('/api/admin/site-data', {method: 'DELETE'});
       const defaults: SiteOverrides = {
         videoSlots: DEFAULT_VIDEO_SLOTS,
+        calligraphyWorks: DEFAULT_CALLIGRAPHY_WORKS,
         heroIntro: SITE_INFO.heroIntro,
         heroSubtitle: SITE_INFO.heroSubtitle,
         locationText: SITE_INFO.location,
@@ -878,6 +1196,7 @@ export function AdminPortal({
         adminShortcut: DEFAULT_ADMIN_SHORTCUT,
       };
       setDraftVideos(defaults.videoSlots);
+      setDraftGalleryWorks(defaults.calligraphyWorks);
       setDraftPublicName(defaults.publicName);
       setDraftHeroSubtitle(defaults.heroSubtitle);
       setDraftLocationText(defaults.locationText);
@@ -910,56 +1229,368 @@ export function AdminPortal({
   };
 
   const handleToggleRead = async (item: InquiryRecord) => {
-    if (!token) return;
-    const res = await fetch(`/api/admin/inquiries/${encodeURIComponent(item.id)}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({read: !item.read}),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as {inquiries?: InquiryRecord[]};
-      if (Array.isArray(data.inquiries)) setInquiries(data.inquiries);
+    if (!sessionActive) return;
+    const nextRead = !item.read;
+    setInquiries((prev) =>
+      prev.map((entry) => (entry.id === item.id ? {...entry, read: nextRead} : entry)),
+    );
+    if (firebaseUser && isVerifiedOwnerUser(firebaseUser)) {
+      await updateInquiryReadInFirestore(item.id, nextRead).catch(() => {});
     }
+    await adminFetch(`/api/admin/inquiries/${encodeURIComponent(item.id)}`, {
+      method: 'PATCH',
+      includeJson: true,
+      body: {read: nextRead},
+    }).catch(() => undefined);
   };
 
   const handleDeleteInquiry = async (id: string) => {
-    if (!token) return;
-    const res = await fetch(`/api/admin/inquiries/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: {Authorization: `Bearer ${token}`},
-    });
-    if (res.ok) {
-      const data = (await res.json()) as {inquiries?: InquiryRecord[]};
-      if (Array.isArray(data.inquiries)) setInquiries(data.inquiries);
+    if (!sessionActive) return;
+    setInquiries((prev) => prev.filter((entry) => entry.id !== id));
+    if (firebaseUser && isVerifiedOwnerUser(firebaseUser)) {
+      await deleteInquiryFromFirestore(id).catch(() => {});
     }
+    await adminFetch(`/api/admin/inquiries/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).catch(() => undefined);
   };
 
   const handleChangePasscode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!token) return;
+    if (!sessionActive) return;
     setPassChangeMsg('');
-    const res = await fetch('/api/admin/change-passcode', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        currentPasscode: currentPassInput,
-        newPasscode: newPassInput,
-      }),
-    });
-    const data = (await res.json()) as {ok?: boolean; error?: string};
-    if (!res.ok) {
-      setPassChangeMsg(data.error || 'Could not update passcode.');
+    setPassChangeIsError(false);
+
+    if (!currentPassInput) {
+      setPassChangeIsError(true);
+      setPassChangeMsg('Please enter your current passcode.');
       return;
     }
-    setCurrentPassInput('');
-    setNewPassInput('');
-    setPassChangeMsg('Passcode updated successfully.');
+    if (newPassInput.length < 8) {
+      setPassChangeIsError(true);
+      setPassChangeMsg('New passcode must be at least 8 characters long.');
+      return;
+    }
+    if (newPassInput !== confirmNewPassInput) {
+      setPassChangeIsError(true);
+      setPassChangeMsg('New passcode and Confirm New Passcode do not match.');
+      return;
+    }
+    if (newPassInput === currentPassInput) {
+      setPassChangeIsError(true);
+      setPassChangeMsg('New passcode must be different from your current passcode.');
+      return;
+    }
+
+    setPassChangeSubmitting(true);
+    try {
+      const idToken = await getOwnerIdToken(true);
+      const res = await adminFetch('/api/admin/change-passcode', {
+        method: 'POST',
+        includeJson: true,
+        forceRefreshIdToken: Boolean(idToken),
+        body: {
+          currentPasscode: currentPassInput,
+          newPasscode: newPassInput,
+          confirmNewPasscode: confirmNewPassInput,
+          ...(idToken ? {idToken} : {}),
+        },
+      });
+      const {data} = await safeReadJson<{
+        ok?: boolean;
+        token?: string;
+        rotated?: boolean;
+        requireRelogin?: boolean;
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        setPassChangeIsError(true);
+        setPassChangeMsg(data?.error || 'Could not update password. Please verify your entries.');
+        if (res.status === 401 && data?.error?.toLowerCase().includes('session invalidated')) {
+          setToken(null);
+          setSessionActive(false);
+        }
+        return;
+      }
+
+      if (data?.token) {
+        setToken(data.token);
+      }
+      setSessionActive(true);
+      setCurrentPassInput('');
+      setNewPassInput('');
+      setConfirmNewPassInput('');
+      setPassChangeIsError(false);
+      setPassChangeMsg(
+        data?.message ||
+          'Admin password updated securely. Your current session remains active.',
+      );
+      void refreshAdminWorkspace();
+    } catch {
+      setPassChangeIsError(true);
+      setPassChangeMsg('Network error updating password. Please try again.');
+    } finally {
+      setPassChangeSubmitting(false);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sessionActive) return;
+    setUserFeedback('');
+    setUserIsError(false);
+    if (newUserName.trim().length < 2) {
+      setUserIsError(true);
+      setUserFeedback('Enter a name (at least 2 characters).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(newUserEmail.trim())) {
+      setUserIsError(true);
+      setUserFeedback('Enter a valid email address.');
+      return;
+    }
+    setUserSaving(true);
+    try {
+      const res = await adminFetch('/api/admin/users', {
+        method: 'POST',
+        includeJson: true,
+        body: {
+          name: newUserName.trim(),
+          email: newUserEmail.trim(),
+          role: newUserRole,
+          status: 'active',
+          permissions: newUserPerms,
+        },
+      });
+      const {data} = await safeReadJson<{users?: ManagedUserRecord[]; error?: string}>(res);
+      if (!res.ok || !data?.users) {
+        setUserIsError(true);
+        setUserFeedback(data?.error || 'Could not add user.');
+        return;
+      }
+      setManagedUsers(data.users);
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserRole('editor');
+      setNewUserPerms(defaultPermissionsForRole('editor'));
+      setUserFeedback('User added with configured role and permissions.');
+      void refreshAdminWorkspace();
+    } catch {
+      setUserIsError(true);
+      setUserFeedback('Network error creating user.');
+    } finally {
+      setUserSaving(false);
+    }
+  };
+
+  const handleUpdateUser = async (
+    id: string,
+    patch: {
+      role?: AdminUserRole;
+      status?: AdminUserStatus;
+      permissions?: ManagedPermissions;
+      applyRoleDefaults?: boolean;
+    },
+  ) => {
+    if (!sessionActive) return;
+    setUserFeedback('');
+    setUserIsError(false);
+    try {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        includeJson: true,
+        body: patch,
+      });
+      const {data} = await safeReadJson<{users?: ManagedUserRecord[]; error?: string}>(res);
+      if (!res.ok || !data?.users) {
+        setUserIsError(true);
+        setUserFeedback(data?.error || 'Could not update user access.');
+        return;
+      }
+      setManagedUsers(data.users);
+      setUserFeedback('User role and permissions updated.');
+    } catch {
+      setUserIsError(true);
+      setUserFeedback('Network error updating user.');
+    }
+  };
+
+  const handleDeleteUser = async (id: string) => {
+    if (!sessionActive) return;
+    setUserFeedback('');
+    setUserIsError(false);
+    try {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const {data} = await safeReadJson<{users?: ManagedUserRecord[]; error?: string}>(res);
+      if (!res.ok || !data?.users) {
+        setUserIsError(true);
+        setUserFeedback(data?.error || 'Could not delete user.');
+        return;
+      }
+      setManagedUsers(data.users);
+      if (editingUserId === id) setEditingUserId(null);
+      setUserFeedback('User removed.');
+    } catch {
+      setUserIsError(true);
+      setUserFeedback('Network error removing user.');
+    }
+  };
+
+  const handleLibraryFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !sessionActive) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setMediaLibFeedback('Please choose a PNG, JPG, or WebP image file.');
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setMediaLibFeedback('Image must be smaller than 4 MB.');
+      return;
+    }
+    setMediaUploading(true);
+    setMediaLibFeedback('Uploading media...');
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        const res = await adminFetch('/api/admin/upload-portrait', {
+          method: 'POST',
+          includeJson: true,
+          body: {dataUrl},
+        });
+        const {data} = await safeReadJson<{url?: string; error?: string}>(res);
+        if (!res.ok || !data?.url) {
+          setMediaLibFeedback(data?.error || 'Upload failed.');
+          return;
+        }
+        setMediaLibFeedback('Media uploaded to library.');
+        void refreshAdminWorkspace();
+      } catch {
+        setMediaLibFeedback('Network error uploading file.');
+      } finally {
+        setMediaUploading(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleAssignMediaToSlot = async (
+    url: string,
+    field: 'profilePortrait' | 'aboutArtImage' | 'missionQuranImage',
+  ) => {
+    if (!sessionActive) return;
+    if (field === 'profilePortrait') setDraftProfilePortrait(url);
+    if (field === 'aboutArtImage') setDraftAboutArtImage(url);
+    if (field === 'missionQuranImage') setDraftMissionQuranImage(url);
+    const res = await adminFetch('/api/admin/site-data', {
+      method: 'PUT',
+      includeJson: true,
+      body: {[field]: url},
+    });
+    if (res.ok) {
+      onSiteUpdated({...currentSite, [field]: url});
+      setMediaLibFeedback(`Assigned image to ${field === 'profilePortrait' ? 'Profile Portrait' : field === 'aboutArtImage' ? 'About Artwork' : 'Mission Backdrop'} and published live.`);
+      void refreshAdminWorkspace();
+    } else {
+      setMediaLibFeedback('Draft updated — click Publish Changes to apply.');
+    }
+  };
+
+  const handleDeleteMedia = async (filename: string) => {
+    if (!sessionActive) return;
+    const res = await adminFetch(`/api/admin/media/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    });
+    if (res.ok) {
+      setMediaFiles((prev) => prev.filter((f) => f.filename !== filename));
+      setMediaLibFeedback(`Deleted ${filename}.`);
+    } else {
+      setMediaLibFeedback('Could not delete media file.');
+    }
+  };
+
+  const handleResetAnalytics = async () => {
+    if (!sessionActive) return;
+    const res = await adminFetch('/api/admin/analytics', {method: 'DELETE'});
+    if (res.ok) {
+      void refreshAdminWorkspace();
+    }
+  };
+
+  const handleExportWebsiteData = async () => {
+    if (!sessionActive) return;
+    setDataFeedback('');
+    setDataIsError(false);
+    try {
+      const res = await adminFetch('/api/admin/export');
+      const {data} = await safeReadJson<Record<string, unknown>>(res);
+      if (!res.ok || !data) {
+        setDataIsError(true);
+        setDataFeedback('Could not export website data.');
+        return;
+      }
+      const blob = new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `site-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setDataFeedback('Downloaded full website data JSON backup.');
+    } catch {
+      setDataIsError(true);
+      setDataFeedback('Error generating data backup.');
+    }
+  };
+
+  const handleImportWebsiteData = async () => {
+    if (!sessionActive || !dataImportText.trim()) return;
+    setDataFeedback('');
+    setDataIsError(false);
+    try {
+      const parsed = JSON.parse(dataImportText) as Record<string, unknown>;
+      const payload =
+        parsed.siteData && typeof parsed.siteData === 'object'
+          ? (parsed.siteData as Record<string, unknown>)
+          : parsed;
+      const res = await adminFetch('/api/admin/site-data', {
+        method: 'PUT',
+        includeJson: true,
+        body: payload,
+      });
+      const {data} = await safeReadJson<Partial<SiteOverrides> & {error?: string}>(res);
+      if (!res.ok) {
+        setDataIsError(true);
+        setDataFeedback(data?.error || 'Could not import configuration JSON.');
+        return;
+      }
+      const nextSite: SiteOverrides = {
+        ...currentSite,
+        ...data,
+        calligraphyWorks: normalizeCalligraphyWorks(
+          data?.calligraphyWorks ?? currentSite.calligraphyWorks,
+        ),
+        themeId: normalizeThemeId(data?.themeId ?? currentSite.themeId),
+        customLinks: normalizeCustomLinks(data?.customLinks ?? currentSite.customLinks),
+        siteLock: normalizeSiteLock(data?.siteLock ?? currentSite.siteLock),
+        features: normalizeSiteFeatures(data?.features ?? currentSite.features),
+        adminShortcut: normalizeAdminShortcut(data?.adminShortcut ?? currentSite.adminShortcut),
+      };
+      applyThemeToDocument(nextSite.themeId);
+      onSiteUpdated(nextSite);
+      setDataImportText('');
+      setDataFeedback('Imported and published website data configuration.');
+      void refreshAdminWorkspace();
+    } catch {
+      setDataIsError(true);
+      setDataFeedback('Invalid JSON format. Paste a valid exported site configuration.');
+    }
   };
 
   const moveVideoSlot = (index: number, direction: -1 | 1) => {
@@ -1017,8 +1648,37 @@ export function AdminPortal({
     });
   };
 
-  // Unauthenticated Gate View (No shortcut hint shown)
-  if (!token) {
+  const addCalligraphyWork = () => {
+    setDraftGalleryWorks((prev) => [
+      ...prev,
+      {
+        id: `cal-${Date.now()}`,
+        title: 'New Calligraphy Plate',
+        arabicPhrase: 'بِسْمِ اللَّهِ',
+        translation: 'In the name of Allah.',
+        style: 'Thuluth',
+        medium: 'Reed Qalam & Ink on Dark Paper',
+        year: String(new Date().getFullYear()),
+        dimensions: '45 × 60 cm',
+        imageUrl: '/src/assets/images/calligraphy_thuluth_gold_1796102308846.jpg',
+        description: '',
+      },
+    ]);
+  };
+
+  const moveCalligraphyWork = (index: number, direction: -1 | 1) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= draftGalleryWorks.length) return;
+    setDraftGalleryWorks((prev) => {
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(targetIndex, 0, moved);
+      return copy;
+    });
+  };
+
+  // Unauthenticated Gate View — single Admin Password input + Login button only
+  if (!sessionActive) {
     return (
       <div className="min-h-screen bg-[var(--bg-page)] text-[var(--text-page)] flex flex-col">
         <header className="luxury-header h-16 px-6 sm:px-8 flex items-center justify-between">
@@ -1061,96 +1721,63 @@ export function AdminPortal({
                   Retry Connection
                 </button>
               </div>
-            ) : needsSetup ? (
-              <form onSubmit={handleBootstrap} className="space-y-5">
-                <div className="flex items-center gap-2 text-accent text-xs font-medium">
-                  <KeyRound className="w-4 h-4" />
-                  <span>Initial Portal Setup</span>
-                </div>
-                <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
-                  Claim Your Admin Portal
-                </h1>
-                <p className="text-sm text-[#B5AFA2] leading-relaxed">
-                  Create a private passcode (stored securely with scrypt hashing) to manage your
-                  theme, links, profile, site lock, videos, and inquiries.
-                </p>
-                <div>
-                  <label
-                    htmlFor="portal-new-pass"
-                    className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
-                  >
-                    New Passcode (min 6 characters)
-                  </label>
-                  <input
-                    id="portal-new-pass"
-                    type="password"
-                    value={passcode}
-                    onChange={(e) => setPasscode(e.target.value)}
-                    autoFocus
-                    className="w-full px-3.5 py-2.5 text-sm bg-[#080808] border border-accent/30 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="portal-confirm-pass"
-                    className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
-                  >
-                    Confirm Passcode
-                  </label>
-                  <input
-                    id="portal-confirm-pass"
-                    type="password"
-                    value={confirmPasscode}
-                    onChange={(e) => setConfirmPasscode(e.target.value)}
-                    className="w-full px-3.5 py-2.5 text-sm bg-[#080808] border border-accent/30 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
-                  />
-                </div>
-                {authError && <p className="text-xs text-red-400">{authError}</p>}
-                <button
-                  type="submit"
-                  disabled={authSubmitting}
-                  className="w-full py-2.5 text-sm font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
-                >
-                  {authSubmitting ? 'Setting Up...' : 'Create Passcode & Open Portal'}
-                </button>
-              </form>
             ) : (
-              <form onSubmit={handleLogin} className="space-y-5">
-                <div className="flex items-center gap-2 text-accent text-xs font-medium">
-                  <Lock className="w-4 h-4" />
-                  <span>Protected Workspace</span>
+              <form onSubmit={handleLogin} className="space-y-6">
+                <div className="space-y-2">
+                  <div className="inline-flex items-center gap-2 text-accent text-xs font-medium">
+                    <Lock className="w-4 h-4" />
+                    <span>Protected Administrator Portal</span>
+                  </div>
+                  <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
+                    Admin Portal
+                  </h1>
+                  <p className="text-sm text-[#B5AFA2] leading-relaxed">
+                    Enter your Admin Password to access full website controls.
+                  </p>
                 </div>
-                <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
-                  Admin Portal Sign In
-                </h1>
-                <p className="text-sm text-[#B5AFA2] leading-relaxed">
-                  {envConfigured
-                    ? 'Enter your configured ADMIN_PASSCODE secret to manage your website.'
-                    : 'Enter your private Admin Portal passcode to continue.'}
-                </p>
+
                 <div>
                   <label
                     htmlFor="portal-login-pass"
                     className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
                   >
-                    Passcode
+                    Admin Password
                   </label>
-                  <input
-                    id="portal-login-pass"
-                    type="password"
-                    value={passcode}
-                    onChange={(e) => setPasscode(e.target.value)}
-                    autoFocus
-                    className="w-full px-3.5 py-2.5 text-sm bg-[#080808] border border-accent/30 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
-                  />
+                  <div className="relative">
+                    <input
+                      id="portal-login-pass"
+                      type={showGatePass ? 'text' : 'password'}
+                      value={passcode}
+                      onChange={(e) => setPasscode(e.target.value)}
+                      autoFocus
+                      autoComplete="current-password"
+                      placeholder="Enter Admin Password"
+                      className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-[#080808] border border-accent/35 rounded-lg text-[var(--text-page)] placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-accent"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowGatePass((s) => !s)}
+                      aria-label={showGatePass ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#B5AFA2] hover:text-accent cursor-pointer"
+                    >
+                      {showGatePass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
-                {authError && <p className="text-xs text-red-400">{authError}</p>}
+
+                {authError && (
+                  <div className="p-3 rounded-lg bg-red-500/10 border border-red-400/35 text-xs text-red-300 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{authError}</span>
+                  </div>
+                )}
+
                 <button
                   type="submit"
                   disabled={authSubmitting}
                   className="w-full py-2.5 text-sm font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
                 >
-                  {authSubmitting ? 'Signing In...' : 'Enter Admin Portal'}
+                  {authSubmitting ? 'Signing In...' : 'Login'}
                 </button>
               </form>
             )}
@@ -1167,17 +1794,20 @@ export function AdminPortal({
     count?: number;
   }[] = [
     {id: 'overview', label: 'Overview', icon: LayoutDashboard},
-    {id: 'appearance', label: 'Theme, Lock & Controls', icon: Palette},
-    {id: 'links', label: 'Links & Channels', icon: Link2, count: enabledCustomLinkCount},
-    {id: 'content', label: 'Profile, Photos & Copy', icon: FileText},
+    {id: 'users', label: 'Users & Permissions', icon: Users, count: managedUsers.length},
+    {id: 'content', label: 'Pages & Content', icon: FileText},
+    {id: 'media', label: 'Media & Files', icon: FolderOpen, count: mediaFiles.length},
     {id: 'videos', label: 'Videos Manager', icon: Video, count: draftVideos.length},
+    {id: 'links', label: 'Links & Channels', icon: Link2, count: enabledCustomLinkCount},
+    {id: 'appearance', label: 'Theme, Lock & Controls', icon: Palette},
+    {id: 'analytics', label: 'Analytics & Activity', icon: BarChart3},
     {
       id: 'inquiries',
       label: 'Inquiries Inbox',
       icon: Inbox,
       count: unreadCount || inquiries.length,
     },
-    {id: 'settings', label: 'Quick Access & Security', icon: Settings},
+    {id: 'settings', label: 'Settings & Data', icon: Settings},
   ];
 
   const showPublishButton =
@@ -1191,10 +1821,18 @@ export function AdminPortal({
   return (
     <div className="min-h-screen bg-[var(--bg-page)] text-[var(--text-page)] flex flex-col">
       {/* Top Portal Header */}
-      <header className="sticky top-0 z-30 luxury-header h-16 px-6 sm:px-8 flex items-center justify-between gap-4">
+      <header className="sticky top-0 z-30 luxury-header h-16 px-4 sm:px-8 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen((prev) => !prev)}
+            aria-label={mobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            className="lg:hidden p-2 rounded-lg bg-[#121212] border border-accent/25 text-[var(--text-page)] hover:border-accent cursor-pointer"
+          >
+            {mobileNavOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
           <KhatamMedallion className="w-5 h-5 text-accent shrink-0" />
-          <span className="font-display text-lg font-semibold truncate">
+          <span className="font-display text-base sm:text-lg font-semibold truncate">
             {currentSite.publicName} · Admin Portal
           </span>
           {currentSite.siteLock.enabled && (
@@ -1205,13 +1843,13 @@ export function AdminPortal({
           )}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {showPublishButton && (
             <button
               type="button"
               onClick={handleSaveSite}
               disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60 whitespace-nowrap"
             >
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? 'Saving...' : 'Publish Changes'}</span>
@@ -1221,29 +1859,29 @@ export function AdminPortal({
           <button
             type="button"
             onClick={handleExit}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/25 hover:border-accent rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/25 hover:border-accent rounded-lg transition-colors cursor-pointer whitespace-nowrap"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>View Site</span>
+            <span className="hidden sm:inline">View Site</span>
           </button>
 
           <button
             type="button"
             onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#B5AFA2] hover:text-[var(--text-page)] bg-[#121212] border border-white/10 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs font-medium text-[#B5AFA2] hover:text-[var(--text-page)] bg-[#121212] border border-white/10 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
+            <span className="hidden sm:inline">Logout</span>
           </button>
         </div>
       </header>
 
-      <div className="flex-1 max-w-7xl w-full mx-auto px-6 sm:px-8 py-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
+      <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8">
         {/* Left Sidebar Navigation */}
-        <aside className="lg:col-span-3 space-y-2">
+        <aside className={`${mobileNavOpen ? 'block' : 'hidden'} lg:block lg:col-span-3 space-y-2`}>
           <nav
             aria-label="Admin Portal Sections"
-            className="flex lg:flex-col gap-1.5 overflow-x-auto pb-2 lg:pb-0"
+            className="flex flex-col gap-1.5"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -1252,15 +1890,18 @@ export function AdminPortal({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`flex items-center justify-between gap-3 px-4 py-2.5 text-sm font-medium rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setMobileNavOpen(false);
+                  }}
+                  className={`flex items-center justify-between gap-3 px-4 py-2.5 text-sm font-medium rounded-xl transition-colors cursor-pointer whitespace-nowrap ${
                     active
                       ? 'bg-accent text-[#080808] font-semibold'
                       : 'text-[#B5AFA2] hover:text-[var(--text-page)] hover:bg-[#121212]'
                   }`}
                 >
                   <span className="flex items-center gap-2.5">
-                    <Icon className="w-4 h-4" />
+                    <Icon className="w-4 h-4 shrink-0" />
                     <span>{item.label}</span>
                   </span>
                   {typeof item.count === 'number' && (
@@ -1353,8 +1994,36 @@ export function AdminPortal({
                 <div className="flex flex-wrap gap-3">
                   <button
                     type="button"
-                    onClick={() => setActiveTab('appearance')}
+                    onClick={() => setActiveTab('users')}
                     className="px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer"
+                  >
+                    Manage Users &amp; Permissions
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('content')}
+                    className="px-4 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/30 hover:border-accent rounded-lg cursor-pointer"
+                  >
+                    Edit Pages, Profile &amp; Copy
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('media')}
+                    className="px-4 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/30 hover:border-accent rounded-lg cursor-pointer"
+                  >
+                    Media &amp; Files ({mediaFiles.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('analytics')}
+                    className="px-4 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/30 hover:border-accent rounded-lg cursor-pointer"
+                  >
+                    Analytics &amp; Activity ({analyticsData?.totalViews ?? 0} views)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('appearance')}
+                    className="px-4 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/30 hover:border-accent rounded-lg cursor-pointer"
                   >
                     Change Theme &amp; Site Lock
                   </button>
@@ -1364,13 +2033,6 @@ export function AdminPortal({
                     className="px-4 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/30 hover:border-accent rounded-lg cursor-pointer"
                   >
                     Add &amp; Edit Links
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('content')}
-                    className="px-4 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/30 hover:border-accent rounded-lg cursor-pointer"
-                  >
-                    Edit Profile, Photos &amp; Copy
                   </button>
                   <button
                     type="button"
@@ -1409,6 +2071,658 @@ export function AdminPortal({
               </div>
             </div>
           )}
+
+          {/* USERS & PERMISSIONS TAB */}
+          {activeTab === 'users' && (() => {
+            const q = userSearch.trim().toLowerCase();
+            const filteredUsers = managedUsers.filter((u) => {
+              const matchesRole = userRoleFilter === 'all' || u.role === userRoleFilter;
+              const matchesSearch =
+                !q || u.name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q);
+              return matchesRole && matchesSearch;
+            });
+
+            return (
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
+                      Users &amp; Permissions
+                    </h1>
+                    <p className="mt-1 text-sm text-[#B5AFA2]">
+                      Manage administrators, editors, moderators, viewers, and granular section
+                      permissions.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void refreshAdminWorkspace()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/25 hover:border-accent rounded-lg cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {/* Add User Form */}
+                <form
+                  onSubmit={handleCreateUser}
+                  className="luxury-surface rounded-2xl p-6 space-y-5"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <UserPlus className="w-5 h-5 text-accent" />
+                    <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                      Add New User
+                    </h2>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                      <label
+                        htmlFor="new-user-name"
+                        className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
+                      >
+                        Full Name
+                      </label>
+                      <input
+                        id="new-user-name"
+                        type="text"
+                        maxLength={80}
+                        value={newUserName}
+                        onChange={(e) => setNewUserName(e.target.value)}
+                        placeholder="e.g. Content Editor"
+                        className="w-full px-3.5 py-2 text-sm bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="new-user-email"
+                        className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
+                      >
+                        Email Address
+                      </label>
+                      <input
+                        id="new-user-email"
+                        type="email"
+                        maxLength={254}
+                        value={newUserEmail}
+                        onChange={(e) => setNewUserEmail(e.target.value)}
+                        placeholder="user@example.com"
+                        className="w-full px-3.5 py-2 text-sm bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="new-user-role"
+                        className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
+                      >
+                        Role Preset
+                      </label>
+                      <select
+                        id="new-user-role"
+                        value={newUserRole}
+                        onChange={(e) => {
+                          const role = e.target.value as AdminUserRole;
+                          setNewUserRole(role);
+                          setNewUserPerms(defaultPermissionsForRole(role));
+                        }}
+                        className="w-full px-3.5 py-2 text-sm bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                      >
+                        <option value="admin">Administrator</option>
+                        <option value="editor">Editor</option>
+                        <option value="moderator">Moderator</option>
+                        <option value="viewer">Viewer</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-[#D5CFC2]">Access Permissions</div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {PERMISSION_LABELS.map((perm) => {
+                        const checked = newUserPerms[perm.key];
+                        return (
+                          <button
+                            key={perm.key}
+                            type="button"
+                            onClick={() =>
+                              setNewUserPerms((prev) => ({
+                                ...prev,
+                                [perm.key]: !prev[perm.key],
+                              }))
+                            }
+                            className={`px-3 py-2 text-xs rounded-lg border text-left transition-colors cursor-pointer ${
+                              checked
+                                ? 'bg-accent/15 border-accent/50 text-[var(--text-page)]'
+                                : 'bg-[#080808] border-white/10 text-[#B5AFA2]'
+                            }`}
+                          >
+                            {checked ? '✓ ' : ''}
+                            {perm.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {userFeedback && (
+                    <div
+                      className={`p-3 rounded-lg border text-xs ${
+                        userIsError
+                          ? 'bg-red-500/10 border-red-400/35 text-red-300'
+                          : 'bg-emerald-500/10 border-emerald-400/35 text-emerald-300'
+                      }`}
+                    >
+                      {userFeedback}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={userSaving}
+                      className="inline-flex items-center gap-2 px-5 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>{userSaving ? 'Adding User...' : 'Add User'}</span>
+                    </button>
+                  </div>
+                </form>
+
+                {/* Users Filter & List */}
+                <div className="luxury-surface rounded-2xl p-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row gap-3 justify-between">
+                    <div className="relative flex-1 max-w-sm">
+                      <Search className="w-4 h-4 text-[#B5AFA2] absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="search"
+                        value={userSearch}
+                        onChange={(e) => setUserSearch(e.target.value)}
+                        placeholder="Search users by name or email..."
+                        className="w-full pl-9 pr-3 py-2 text-xs bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                      />
+                    </div>
+                    <select
+                      value={userRoleFilter}
+                      onChange={(e) =>
+                        setUserRoleFilter(e.target.value as 'all' | AdminUserRole)
+                      }
+                      className="px-3 py-2 text-xs bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                    >
+                      <option value="all">All Roles ({managedUsers.length})</option>
+                      <option value="admin">Admins</option>
+                      <option value="editor">Editors</option>
+                      <option value="moderator">Moderators</option>
+                      <option value="viewer">Viewers</option>
+                    </select>
+                  </div>
+
+                  {usersLoading ? (
+                    <p className="text-sm text-[#B5AFA2] py-6 text-center">Loading users...</p>
+                  ) : filteredUsers.length === 0 ? (
+                    <p className="text-sm text-[#B5AFA2] py-6 text-center">
+                      No matching users found.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {filteredUsers.map((user) => {
+                        const isEditing = editingUserId === user.id;
+                        return (
+                          <div
+                            key={user.id}
+                            className="p-4 rounded-xl bg-[#080808] border border-white/10 space-y-3"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-medium text-sm text-[var(--text-page)]">
+                                    {user.name}
+                                  </span>
+                                  {user.isPrimary && (
+                                    <span className="px-2 py-0.5 text-[10px] font-mono rounded bg-accent/20 text-accent">
+                                      Primary Owner
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`px-2 py-0.5 text-[10px] font-mono rounded ${
+                                      user.status === 'active'
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : 'bg-red-500/15 text-red-300'
+                                    }`}
+                                  >
+                                    {user.status}
+                                  </span>
+                                </div>
+                                <div className="text-xs text-[#B5AFA2] font-mono mt-0.5">
+                                  {user.email}
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <select
+                                  disabled={user.isPrimary}
+                                  value={user.role}
+                                  onChange={(e) =>
+                                    void handleUpdateUser(user.id, {
+                                      role: e.target.value as AdminUserRole,
+                                      applyRoleDefaults: true,
+                                    })
+                                  }
+                                  className="px-2.5 py-1.5 text-xs bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] disabled:opacity-60"
+                                >
+                                  <option value="admin">Admin</option>
+                                  <option value="editor">Editor</option>
+                                  <option value="moderator">Moderator</option>
+                                  <option value="viewer">Viewer</option>
+                                </select>
+
+                                {!user.isPrimary && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleUpdateUser(user.id, {
+                                          status:
+                                            user.status === 'active' ? 'suspended' : 'active',
+                                        })
+                                      }
+                                      className="px-2.5 py-1.5 text-xs bg-[#121212] border border-white/15 hover:border-accent rounded-lg text-[#D5CFC2] cursor-pointer"
+                                    >
+                                      {user.status === 'active' ? 'Suspend' : 'Activate'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setEditingUserId(isEditing ? null : user.id)
+                                      }
+                                      className="px-2.5 py-1.5 text-xs bg-[#121212] border border-accent/30 text-accent rounded-lg cursor-pointer"
+                                    >
+                                      {isEditing ? 'Hide Permissions' : 'Permissions'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteUser(user.id)}
+                                      className="p-1.5 text-zinc-400 hover:text-red-400 cursor-pointer"
+                                      aria-label={`Remove ${user.name}`}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {isEditing && !user.isPrimary && (
+                              <div className="pt-3 border-t border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                {PERMISSION_LABELS.map((perm) => {
+                                  const enabled = user.permissions[perm.key];
+                                  return (
+                                    <button
+                                      key={perm.key}
+                                      type="button"
+                                      onClick={() =>
+                                        void handleUpdateUser(user.id, {
+                                          permissions: {
+                                            ...user.permissions,
+                                            [perm.key]: !enabled,
+                                          },
+                                        })
+                                      }
+                                      className={`px-2.5 py-1.5 text-xs rounded-lg border text-left cursor-pointer ${
+                                        enabled
+                                          ? 'bg-accent/15 border-accent/50 text-[var(--text-page)]'
+                                          : 'bg-[#121212] border-white/10 text-[#B5AFA2]'
+                                      }`}
+                                    >
+                                      {enabled ? '✓ ' : ''}
+                                      {perm.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* MEDIA & FILES LIBRARY TAB */}
+          {activeTab === 'media' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
+                    Media &amp; Files
+                  </h1>
+                  <p className="mt-1 text-sm text-[#B5AFA2]">
+                    Upload images, assign them directly to website sections, copy asset URLs, or
+                    delete unused files.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  <input
+                    ref={libraryUploadRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={handleLibraryFileUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={mediaUploading}
+                    onClick={() => libraryUploadRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{mediaUploading ? 'Uploading...' : 'Upload Image'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {mediaLibFeedback && (
+                <div className="p-3 rounded-xl bg-[#121212] border border-accent/35 text-xs text-accent">
+                  {mediaLibFeedback}
+                </div>
+              )}
+
+              {mediaLoading ? (
+                <div className="luxury-surface rounded-2xl p-10 text-center text-sm text-[#B5AFA2]">
+                  Loading uploaded media...
+                </div>
+              ) : mediaFiles.length === 0 ? (
+                <div className="luxury-surface rounded-2xl p-12 text-center space-y-3">
+                  <FolderOpen className="w-8 h-8 text-accent mx-auto opacity-70" />
+                  <p className="text-sm text-[#B5AFA2]">
+                    No uploaded files in the media library yet. Upload a PNG, JPG, or WebP image to
+                    get started.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                  {mediaFiles.map((file) => (
+                    <div
+                      key={file.filename}
+                      className="luxury-surface rounded-2xl p-4 space-y-3 flex flex-col justify-between"
+                    >
+                      <div className="space-y-3">
+                        <div className="aspect-video rounded-xl overflow-hidden bg-[#080808] border border-white/10">
+                          <ResilientImage
+                            src={file.url}
+                            alt={file.filename}
+                            title={file.filename}
+                            containerClassName="w-full h-full"
+                            className="object-cover"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="text-xs font-mono text-[var(--text-page)] truncate">
+                            {file.filename}
+                          </div>
+                          <div className="text-[11px] text-[#B5AFA2] font-mono tabular-nums">
+                            {(file.sizeBytes / 1024).toFixed(1)} KB ·{' '}
+                            {new Date(file.createdAt).toLocaleDateString()}
+                          </div>
+                          {file.usedIn.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-1">
+                              {file.usedIn.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="px-2 py-0.5 text-[10px] rounded bg-accent/20 text-accent"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-2 pt-2 border-t border-white/10">
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleAssignMediaToSlot(file.url, 'profilePortrait')}
+                            className="px-2 py-1 text-[11px] bg-[#121212] border border-white/15 hover:border-accent rounded text-[#D5CFC2] cursor-pointer"
+                          >
+                            Set Portrait
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleAssignMediaToSlot(file.url, 'aboutArtImage')}
+                            className="px-2 py-1 text-[11px] bg-[#121212] border border-white/15 hover:border-accent rounded text-[#D5CFC2] cursor-pointer"
+                          >
+                            Set About Art
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleAssignMediaToSlot(file.url, 'missionQuranImage')
+                            }
+                            className="px-2 py-1 text-[11px] bg-[#121212] border border-white/15 hover:border-accent rounded text-[#D5CFC2] cursor-pointer"
+                          >
+                            Set Mission
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(file.url);
+                              setCopiedMediaUrl(file.url);
+                              window.setTimeout(() => setCopiedMediaUrl(''), 2000);
+                            }}
+                            className="inline-flex items-center gap-1 text-xs text-accent hover:underline cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>{copiedMediaUrl === file.url ? 'Copied!' : 'Copy URL'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteMedia(file.filename)}
+                            className="inline-flex items-center gap-1 text-xs text-zinc-400 hover:text-red-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ANALYTICS & ACTIVITY TAB */}
+          {activeTab === 'analytics' && (() => {
+            const maxViews = Math.max(
+              1,
+              ...(analyticsData?.last7Days.map((d) => d.views) || [1]),
+            );
+            const filteredLogs = (analyticsData?.activityLog || []).filter(
+              (entry) => activityFilter === 'all' || entry.type === activityFilter,
+            );
+
+            return (
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
+                      Analytics &amp; Activity
+                    </h1>
+                    <p className="mt-1 text-sm text-[#B5AFA2]">
+                      Track real visitor pageviews, link &amp; video interactions, and admin audit
+                      activity.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void refreshAdminWorkspace()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/25 hover:border-accent rounded-lg cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Refresh</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleResetAnalytics()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-300 bg-red-500/10 border border-red-400/30 hover:bg-red-500/20 rounded-lg cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset Counters</span>
+                    </button>
+                  </div>
+                </div>
+
+                {analyticsLoading && !analyticsData ? (
+                  <div className="luxury-surface rounded-2xl p-10 text-center text-sm text-[#B5AFA2]">
+                    Loading website analytics...
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                      <div className="luxury-surface rounded-2xl p-5">
+                        <div className="text-xs text-[#B5AFA2]">Total Pageviews</div>
+                        <div className="mt-2 font-display text-3xl font-semibold text-accent tabular-nums">
+                          {analyticsData?.totalViews ?? 0}
+                        </div>
+                      </div>
+                      <div className="luxury-surface rounded-2xl p-5">
+                        <div className="text-xs text-[#B5AFA2]">Video Plays</div>
+                        <div className="mt-2 font-display text-3xl font-semibold text-[var(--text-page)] tabular-nums">
+                          {analyticsData?.eventCounts.video_click ?? 0}
+                        </div>
+                      </div>
+                      <div className="luxury-surface rounded-2xl p-5">
+                        <div className="text-xs text-[#B5AFA2]">Channel Clicks</div>
+                        <div className="mt-2 font-display text-3xl font-semibold text-[var(--text-page)] tabular-nums">
+                          {analyticsData?.eventCounts.link_click ?? 0}
+                        </div>
+                      </div>
+                      <div className="luxury-surface rounded-2xl p-5">
+                        <div className="text-xs text-[#B5AFA2]">Contact Submissions</div>
+                        <div className="mt-2 font-display text-3xl font-semibold text-[var(--text-page)] tabular-nums">
+                          {analyticsData?.eventCounts.contact_submit ?? 0}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                      <div className="lg:col-span-7 luxury-surface rounded-2xl p-6 space-y-4">
+                        <div className="flex items-center gap-2">
+                          <BarChart3 className="w-4 h-4 text-accent" />
+                          <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                            Last 7 Days Pageviews
+                          </h2>
+                        </div>
+                        <div className="grid grid-cols-7 gap-2 items-end h-40 pt-4">
+                          {(analyticsData?.last7Days || []).map((day) => (
+                            <div key={day.date} className="flex flex-col items-center gap-2 h-full justify-end">
+                              <span className="text-[11px] font-mono text-accent tabular-nums">
+                                {day.views}
+                              </span>
+                              <div className="w-full bg-white/5 rounded-t-md flex-1 flex items-end overflow-hidden">
+                                <div
+                                  className="w-full bg-accent/80 rounded-t-md transition-all"
+                                  style={{
+                                    height: `${Math.max(6, Math.round((day.views / maxViews) * 100))}%`,
+                                  }}
+                                />
+                              </div>
+                              <span className="text-[10px] font-mono text-[#B5AFA2]">
+                                {day.date.slice(5)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="lg:col-span-5 luxury-surface rounded-2xl p-6 space-y-4">
+                        <div className="flex items-center gap-2">
+                          <Activity className="w-4 h-4 text-accent" />
+                          <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                            Top Targets
+                          </h2>
+                        </div>
+                        {(analyticsData?.topTargets || []).length === 0 ? (
+                          <p className="text-xs text-[#B5AFA2]">
+                            Visitor interactions will appear here once recorded.
+                          </p>
+                        ) : (
+                          <ul className="space-y-2.5 text-xs">
+                            {(analyticsData?.topTargets || []).map((item) => (
+                              <li
+                                key={item.label}
+                                className="flex items-center justify-between gap-2 pb-2 border-b border-white/5"
+                              >
+                                <span className="text-[#D5CFC2] truncate">{item.label}</span>
+                                <span className="font-mono text-accent tabular-nums">
+                                  {item.count}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="luxury-surface rounded-2xl p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                          Activity Log
+                        </h2>
+                        <select
+                          value={activityFilter}
+                          onChange={(e) => setActivityFilter(e.target.value)}
+                          className="px-3 py-1.5 text-xs bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)]"
+                        >
+                          <option value="all">All Events</option>
+                          <option value="auth">Authentication</option>
+                          <option value="content">Content</option>
+                          <option value="media">Media</option>
+                          <option value="users">Users</option>
+                          <option value="settings">Settings</option>
+                          <option value="visitor">Visitor Actions</option>
+                        </select>
+                      </div>
+
+                      {filteredLogs.length === 0 ? (
+                        <p className="text-xs text-[#B5AFA2]">No activity entries recorded yet.</p>
+                      ) : (
+                        <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                          {filteredLogs.map((entry) => (
+                            <div
+                              key={entry.id}
+                              className="p-3 rounded-xl bg-[#080808] border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div>
+                                <span className="font-medium text-[var(--text-page)]">
+                                  {entry.action}
+                                </span>
+                                {entry.detail && (
+                                  <span className="text-[#B5AFA2]"> — {entry.detail}</span>
+                                )}
+                              </div>
+                              <span className="font-mono text-[11px] text-[#B5AFA2] tabular-nums">
+                                {new Date(entry.createdAt).toLocaleString()}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
 
           {/* THEME, LOCK & CONTROLS TAB */}
           {activeTab === 'appearance' && (
@@ -2465,6 +3779,258 @@ export function AdminPortal({
                   </button>
                 </div>
               </div>
+
+              {/* Arabic Calligraphy Gallery Editor */}
+              <div className="luxury-surface rounded-2xl p-6 sm:p-8 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <PenTool className="w-4 h-4 text-accent" />
+                    <div>
+                      <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                        Arabic Calligraphy Gallery ({draftGalleryWorks.length})
+                      </h2>
+                      <p className="text-xs text-[#B5AFA2]">
+                        Manage plates, Arabic script phrases, translations, mediums, and images for
+                        your dedicated Calligraphy Gallery.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addCalligraphyWork}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Calligraphy Plate</span>
+                  </button>
+                </div>
+
+                <div className="space-y-4">
+                  {draftGalleryWorks.map((work, idx) => (
+                    <div
+                      key={work.id}
+                      className="p-4 sm:p-5 rounded-xl bg-[#080808] border border-white/10 grid grid-cols-1 md:grid-cols-12 gap-4 items-start"
+                    >
+                      <div className="md:col-span-3 aspect-[4/3] rounded-lg overflow-hidden border border-accent/25 bg-[#121212]">
+                        <ResilientImage
+                          src={work.imageUrl}
+                          alt={work.title}
+                          title={work.title}
+                          containerClassName="w-full h-full"
+                          className="object-cover"
+                        />
+                      </div>
+
+                      <div className="md:col-span-9 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-mono text-accent tabular-nums">
+                            Plate #{idx + 1} · {work.style}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => moveCalligraphyWork(idx, -1)}
+                              disabled={idx === 0}
+                              aria-label="Move artwork up"
+                              className="p-1.5 text-[#B5AFA2] hover:text-[var(--text-page)] disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => moveCalligraphyWork(idx, 1)}
+                              disabled={idx === draftGalleryWorks.length - 1}
+                              aria-label="Move artwork down"
+                              className="p-1.5 text-[#B5AFA2] hover:text-[var(--text-page)] disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                            {draftGalleryWorks.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDraftGalleryWorks((prev) =>
+                                    prev.filter((item) => item.id !== work.id),
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 text-xs text-zinc-400 hover:text-red-400 cursor-pointer ml-1"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <input
+                            type="text"
+                            maxLength={120}
+                            value={work.title}
+                            onChange={(e) =>
+                              setDraftGalleryWorks((prev) =>
+                                prev.map((item) =>
+                                  item.id === work.id ? {...item, title: e.target.value} : item,
+                                ),
+                              )
+                            }
+                            placeholder="Artwork title"
+                            className="sm:col-span-2 px-3 py-2 text-sm bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                          />
+                          <select
+                            value={work.style}
+                            onChange={(e) =>
+                              setDraftGalleryWorks((prev) =>
+                                prev.map((item) =>
+                                  item.id === work.id
+                                    ? {
+                                        ...item,
+                                        style: e.target.value as Exclude<CalligraphyStyle, 'All'>,
+                                      }
+                                    : item,
+                                ),
+                              )
+                            }
+                            className="px-3 py-2 text-sm bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                          >
+                            {VALID_CALLIGRAPHY_STYLES.map((st) => (
+                              <option key={st} value={st}>
+                                {st} Script
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <input
+                            type="text"
+                            dir="rtl"
+                            maxLength={240}
+                            value={work.arabicPhrase}
+                            onChange={(e) =>
+                              setDraftGalleryWorks((prev) =>
+                                prev.map((item) =>
+                                  item.id === work.id
+                                    ? {...item, arabicPhrase: e.target.value}
+                                    : item,
+                                ),
+                              )
+                            }
+                            placeholder="Arabic phrase"
+                            className="px-3 py-2 text-sm bg-[#121212] border border-white/15 rounded-lg text-accent focus:outline-none focus:ring-2 focus:ring-accent"
+                          />
+                          <input
+                            type="text"
+                            maxLength={320}
+                            value={work.translation}
+                            onChange={(e) =>
+                              setDraftGalleryWorks((prev) =>
+                                prev.map((item) =>
+                                  item.id === work.id
+                                    ? {...item, translation: e.target.value}
+                                    : item,
+                                ),
+                              )
+                            }
+                            placeholder="English translation"
+                            className="px-3 py-2 text-sm bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                          <input
+                            type="text"
+                            maxLength={140}
+                            value={work.medium}
+                            onChange={(e) =>
+                              setDraftGalleryWorks((prev) =>
+                                prev.map((item) =>
+                                  item.id === work.id ? {...item, medium: e.target.value} : item,
+                                ),
+                              )
+                            }
+                            placeholder="Medium"
+                            className="sm:col-span-2 px-3 py-2 text-xs bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                          />
+                          <input
+                            type="text"
+                            maxLength={48}
+                            value={work.dimensions}
+                            onChange={(e) =>
+                              setDraftGalleryWorks((prev) =>
+                                prev.map((item) =>
+                                  item.id === work.id
+                                    ? {...item, dimensions: e.target.value}
+                                    : item,
+                                ),
+                              )
+                            }
+                            placeholder="Dimensions"
+                            className="px-3 py-2 text-xs bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                          />
+                          <input
+                            type="text"
+                            maxLength={16}
+                            value={work.year}
+                            onChange={(e) =>
+                              setDraftGalleryWorks((prev) =>
+                                prev.map((item) =>
+                                  item.id === work.id ? {...item, year: e.target.value} : item,
+                                ),
+                              )
+                            }
+                            placeholder="Year"
+                            className="px-3 py-2 text-xs bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                          />
+                        </div>
+
+                        <input
+                          type="text"
+                          value={work.imageUrl}
+                          onChange={(e) =>
+                            setDraftGalleryWorks((prev) =>
+                              prev.map((item) =>
+                                item.id === work.id ? {...item, imageUrl: e.target.value} : item,
+                              ),
+                            )
+                          }
+                          placeholder="/src/assets/images/... or /api/uploads/..."
+                          className="w-full px-3 py-2 text-xs font-mono bg-[#121212] border border-white/15 rounded-lg text-zinc-300 focus:outline-none focus:ring-2 focus:ring-accent"
+                        />
+
+                        <input
+                          type="text"
+                          maxLength={420}
+                          value={work.description}
+                          onChange={(e) =>
+                            setDraftGalleryWorks((prev) =>
+                              prev.map((item) =>
+                                item.id === work.id
+                                  ? {...item, description: e.target.value}
+                                  : item,
+                              ),
+                            )
+                          }
+                          placeholder="Curatorial note / description"
+                          className="w-full px-3 py-2 text-xs bg-[#121212] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="pt-2 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleSaveSite}
+                    disabled={saving}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{saving ? 'Saving...' : 'Save & Publish Gallery'}</span>
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -2804,255 +4370,540 @@ export function AdminPortal({
             </div>
           )}
 
-          {/* QUICK ACCESS, SECURITY & SEO TAB */}
-          {activeTab === 'settings' && (
-            <div className="space-y-6">
-              <div>
-                <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
-                  Quick Access, Security &amp; SEO
-                </h1>
-                <p className="mt-1 text-sm text-[#B5AFA2]">
-                  Customize your Admin Portal quick-access shortcut, manage passcode security, and
-                  verify deployment indexing assets.
-                </p>
-              </div>
+          {/* SECURITY & ACCOUNT SETTINGS TAB */}
+          {activeTab === 'settings' && (() => {
+            const newPassStrength = evaluatePasswordStrength(newPassInput);
+            const passwordsMatch =
+              Boolean(confirmNewPassInput) && newPassInput === confirmNewPassInput;
+            const passwordsMismatch =
+              Boolean(confirmNewPassInput) && newPassInput !== confirmNewPassInput;
 
-              {/* Quick Access Shortcut Customizer */}
-              <div className="luxury-surface rounded-2xl p-6 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <Keyboard className="w-5 h-5 text-accent" />
-                    <div>
-                      <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
-                        Quick Access Shortcut
-                      </h2>
-                      <p className="text-xs text-[#B5AFA2]">
-                        Choose the key combination that opens or exits your Admin Portal from
-                        anywhere on the site.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="font-mono text-xs px-3 py-1.5 rounded-lg bg-[#080808] border border-accent/40 text-accent">
-                    Active: {formatAdminShortcut(currentSite.adminShortcut)}
-                  </div>
+            return (
+              <div className="space-y-6">
+                <div>
+                  <h1 className="font-display text-3xl font-semibold text-[var(--text-page)]">
+                    Security &amp; Account Settings
+                  </h1>
+                  <p className="mt-1 text-sm text-[#B5AFA2]">
+                    Update your Admin Portal password, manage account verification, customize
+                    quick-access shortcuts, and verify deployment readiness.
+                  </p>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
-                  <div className="md:col-span-5 space-y-1.5">
-                    <span className="block text-xs text-[#D5CFC2]">Record From Keyboard</span>
-                    <button
-                      type="button"
-                      data-shortcut-recorder="true"
-                      onClick={() => {
-                        setRecordingShortcut(true);
-                        setShortcutFeedback(
-                          'Press your key combination now (e.g. Ctrl + Shift + K)...',
-                        );
-                      }}
-                      onBlur={() => setRecordingShortcut(false)}
-                      onKeyDown={handleShortcutRecorderKeyDown}
-                      className={`w-full px-4 py-2.5 text-xs font-mono rounded-lg border text-left transition-colors cursor-pointer ${
-                        recordingShortcut
-                          ? 'bg-accent/15 border-accent text-[var(--text-page)] ring-2 ring-accent/50'
-                          : 'bg-[#080808] border-white/15 hover:border-accent/60 text-zinc-300'
-                      }`}
-                    >
-                      {recordingShortcut
-                        ? 'Listening... press Ctrl/Alt + Key (Esc to cancel)'
-                        : `Click here & press keys (${formatAdminShortcut(draftShortcut)})`}
-                    </button>
-                  </div>
+                {/* Change Password + Account Status Grid */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  {/* Dedicated Change Passcode Form */}
+                  <div className="lg:col-span-7 luxury-surface rounded-2xl p-6 sm:p-7 space-y-5 border border-accent/30">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-lg bg-accent/15 border border-accent/35 flex items-center justify-center shrink-0">
+                          <KeyRound className="w-4 h-4 text-accent" />
+                        </div>
+                        <div>
+                          <h2 className="font-display text-2xl font-semibold text-[var(--text-page)]">
+                            Portal Passcode
+                          </h2>
+                          <p className="text-xs text-[#B5AFA2]">
+                            Change your Admin Portal passcode. Requires your current passcode and
+                            saves securely with scrypt hashing in the persistent database.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
 
-                  <div className="md:col-span-4 space-y-1.5">
-                    <span className="block text-xs text-[#D5CFC2]">Modifiers</span>
-                    <div className="flex flex-wrap gap-2">
-                      {(
-                        [
-                          {id: 'ctrl', label: 'Ctrl / Cmd'},
-                          {id: 'shift', label: 'Shift'},
-                          {id: 'alt', label: 'Alt'},
-                        ] as const
-                      ).map((mod) => {
-                        const active = draftShortcut[mod.id];
-                        return (
+                    {!isVerifiedOwnerUser(firebaseUser) && (
+                      <div className="p-3.5 rounded-xl bg-accent/10 border border-accent/35 text-xs text-[#D5CFC2] space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <span>
+                            Verify your Google owner account ({ADMIN_OWNER_EMAIL}) to store passcode
+                            updates in Cloud Firestore.
+                          </span>
                           <button
-                            key={mod.id}
                             type="button"
-                            onClick={() => {
-                              setDraftShortcut((prev) => {
-                                const next = {...prev, [mod.id]: !prev[mod.id]};
-                                if (!next.ctrl && !next.alt) {
-                                  return prev;
-                                }
-                                return next;
-                              });
-                            }}
-                            className={`px-3 py-2 text-xs font-mono rounded-lg border transition-colors cursor-pointer ${
-                              active
-                                ? 'bg-accent text-[#080808] border-accent font-semibold'
-                                : 'bg-[#080808] text-zinc-400 border-white/15 hover:border-white/30'
-                            }`}
+                            onClick={handleGoogleVerify}
+                            disabled={googleBusy}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg gold-button cursor-pointer"
                           >
-                            {mod.label}
+                            {googleBusy ? 'Verifying...' : 'Verify Google Owner'}
                           </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                        </div>
+                        {cloudVerifyFeedback && (
+                          <p className="text-[11px] text-accent">{cloudVerifyFeedback}</p>
+                        )}
+                      </div>
+                    )}
 
-                  <div className="md:col-span-3 space-y-1.5">
-                    <label htmlFor="portal-shortcut-key" className="block text-xs text-[#D5CFC2]">
-                      Key (A–Z / 0–9)
-                    </label>
-                    <input
-                      id="portal-shortcut-key"
-                      type="text"
-                      maxLength={1}
-                      value={draftShortcut.key}
-                      onChange={(e) => {
-                        const ch = e.target.value.trim().toUpperCase();
-                        if (!ch || /^[A-Z0-9]$/.test(ch)) {
-                          setDraftShortcut((prev) => ({
-                            ...prev,
-                            key: ch || prev.key,
-                          }));
-                        }
-                      }}
-                      className="w-full px-3 py-2 text-sm font-mono uppercase text-center bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
-                    />
-                  </div>
-                </div>
-
-                {shortcutFeedback && <p className="text-xs text-accent">{shortcutFeedback}</p>}
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
-                  <span className="font-mono text-xs text-zinc-400">
-                    New shortcut preview:{' '}
-                    <span className="text-[var(--text-page)] font-semibold">
-                      {formatAdminShortcut(draftShortcut)}
-                    </span>
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => handleSaveShortcut(DEFAULT_ADMIN_SHORTCUT)}
-                      disabled={saving}
-                      className="px-3.5 py-2 text-xs font-medium text-[#B5AFA2] hover:text-[var(--text-page)] bg-[#121212] border border-white/10 rounded-lg cursor-pointer"
-                    >
-                      Reset Default
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSaveShortcut(draftShortcut)}
-                      disabled={saving}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>{saving ? 'Saving...' : 'Save Quick Access'}</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                <div className="luxury-surface rounded-2xl p-6 space-y-4">
-                  <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
-                    Portal Passcode
-                  </h2>
-                  {vercelEphemeral && (
-                    <p className="text-xs text-accent bg-accent/10 border border-accent/30 rounded-lg p-3 leading-relaxed">
-                      Tip for Vercel hosting: add <span className="font-mono">ADMIN_PASSCODE</span>{' '}
-                      in your Vercel Project Environment Variables so your admin passcode stays
-                      permanent across serverless restarts.
-                    </p>
-                  )}
-                  {envConfigured ? (
-                    <p className="text-sm text-[#B5AFA2]">
-                      Passcode is currently managed by the{' '}
-                      <span className="font-mono text-[var(--text-page)]">ADMIN_PASSCODE</span>{' '}
-                      environment secret.
-                    </p>
-                  ) : (
-                    <form onSubmit={handleChangePasscode} className="space-y-3">
+                    <form onSubmit={handleChangePasscode} className="space-y-4">
                       <div>
-                        <label htmlFor="cur-pass" className="block text-xs text-[#D5CFC2] mb-1">
+                        <label
+                          htmlFor="cur-pass"
+                          className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
+                        >
                           Current Passcode
                         </label>
-                        <input
-                          id="cur-pass"
-                          type="password"
-                          value={currentPassInput}
-                          onChange={(e) => setCurrentPassInput(e.target.value)}
-                          className="w-full px-3 py-2 text-sm bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
-                        />
+                        <div className="relative">
+                          <input
+                            id="cur-pass"
+                            type={showCurPass ? 'text' : 'password'}
+                            value={currentPassInput}
+                            onChange={(e) => setCurrentPassInput(e.target.value)}
+                            autoComplete="current-password"
+                            placeholder="Enter current admin passcode"
+                            className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-[#080808] border border-accent/35 rounded-lg text-[var(--text-page)] placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-accent focus:border-accent"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowCurPass((v) => !v)}
+                            aria-label={showCurPass ? 'Hide current passcode' : 'Show current passcode'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#B5AFA2] hover:text-accent cursor-pointer"
+                          >
+                            {showCurPass ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
                       </div>
+
                       <div>
-                        <label htmlFor="new-pass" className="block text-xs text-[#D5CFC2] mb-1">
-                          New Passcode (min 6 characters)
+                        <label
+                          htmlFor="new-pass"
+                          className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
+                        >
+                          New Passcode (minimum 8 characters)
                         </label>
-                        <input
-                          id="new-pass"
-                          type="password"
-                          value={newPassInput}
-                          onChange={(e) => setNewPassInput(e.target.value)}
-                          className="w-full px-3 py-2 text-sm bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
-                        />
+                        <div className="relative">
+                          <input
+                            id="new-pass"
+                            type={showNewPass ? 'text' : 'password'}
+                            value={newPassInput}
+                            onChange={(e) => setNewPassInput(e.target.value)}
+                            autoComplete="new-password"
+                            placeholder="At least 8 characters"
+                            className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-[#080808] border border-accent/35 rounded-lg text-[var(--text-page)] placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-accent focus:border-accent"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowNewPass((v) => !v)}
+                            aria-label={showNewPass ? 'Hide new passcode' : 'Show new passcode'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#B5AFA2] hover:text-accent cursor-pointer"
+                          >
+                            {showNewPass ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+
+                        {/* Live Password Strength Indicator */}
+                        <div className="mt-2.5 space-y-1.5">
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {[1, 2, 3, 4].map((step) => (
+                              <div
+                                key={step}
+                                className={`h-1.5 rounded-full transition-colors ${
+                                  newPassStrength.score >= step
+                                    ? newPassStrength.barClass
+                                    : 'bg-white/10'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className={newPassStrength.textClass}>
+                              Strength: {newPassStrength.label}
+                            </span>
+                            <span className="text-[#B5AFA2]">
+                              Use letters, numbers &amp; symbols
+                            </span>
+                          </div>
+                        </div>
                       </div>
-                      {passChangeMsg && <p className="text-xs text-accent">{passChangeMsg}</p>}
-                      <button
-                        type="submit"
-                        className="px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer"
-                      >
-                        Update Passcode
-                      </button>
+
+                      <div>
+                        <label
+                          htmlFor="confirm-new-pass"
+                          className="block text-xs font-medium text-[#D5CFC2] mb-1.5"
+                        >
+                          Confirm New Passcode
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="confirm-new-pass"
+                            type={showConfirmNewPass ? 'text' : 'password'}
+                            value={confirmNewPassInput}
+                            onChange={(e) => setConfirmNewPassInput(e.target.value)}
+                            autoComplete="new-password"
+                            placeholder="Re-enter new passcode"
+                            className="w-full pl-3.5 pr-10 py-2.5 text-sm bg-[#080808] border border-accent/35 rounded-lg text-[var(--text-page)] placeholder:text-zinc-600 focus:outline-none focus:ring-2 focus:ring-accent focus:border-accent"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowConfirmNewPass((v) => !v)}
+                            aria-label={
+                              showConfirmNewPass
+                                ? 'Hide confirm new passcode'
+                                : 'Show confirm new passcode'
+                            }
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#B5AFA2] hover:text-accent cursor-pointer"
+                          >
+                            {showConfirmNewPass ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                        {passwordsMatch && (
+                          <p className="mt-1.5 text-[11px] text-emerald-300 flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Passcodes match</span>
+                          </p>
+                        )}
+                        {passwordsMismatch && (
+                          <p className="mt-1.5 text-[11px] text-red-400 flex items-center gap-1">
+                            <AlertCircle className="w-3.5 h-3.5" />
+                            <span>Passcodes do not match</span>
+                          </p>
+                        )}
+                      </div>
+
+                      {passChangeMsg && (
+                        <div
+                          className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                            passChangeIsError
+                              ? 'bg-red-500/10 border-red-400/35 text-red-300'
+                              : 'bg-emerald-500/10 border-emerald-400/35 text-emerald-300'
+                          }`}
+                        >
+                          {passChangeIsError ? (
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                          ) : (
+                            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                          )}
+                          <span>{passChangeMsg}</span>
+                        </div>
+                      )}
+
+                      <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
+                        <span className="text-[11px] text-[#B5AFA2]">
+                          Stored securely using scrypt hashing in persistent cloud database.
+                        </span>
+                        <button
+                          type="submit"
+                          disabled={passChangeSubmitting}
+                          className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          <span>
+                            {passChangeSubmitting ? 'Updating Passcode...' : 'Update Passcode'}
+                          </span>
+                        </button>
+                      </div>
                     </form>
-                  )}
+                  </div>
+
+                  {/* Account & Session Summary */}
+                  <div className="lg:col-span-5 space-y-6">
+                    <div className="luxury-surface rounded-2xl p-6 space-y-4">
+                      <div className="flex items-center gap-2.5">
+                        <ShieldCheck className="w-5 h-5 text-accent" />
+                        <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                          Administrator Account
+                        </h2>
+                      </div>
+                      <ul className="space-y-3 text-xs text-[#D5CFC2]">
+                        <li className="flex items-center justify-between gap-3">
+                          <span className="text-[#B5AFA2]">Verified Owner</span>
+                          <span className="font-mono text-[var(--text-page)] truncate">
+                            {firebaseUser?.email || ADMIN_OWNER_EMAIL}
+                          </span>
+                        </li>
+                        <li className="flex items-center justify-between gap-3">
+                          <span className="text-[#B5AFA2]">Credential Storage</span>
+                          <span className="text-accent font-medium">Persistent Cloud Database</span>
+                        </li>
+                        <li className="flex items-center justify-between gap-3">
+                          <span className="text-[#B5AFA2]">Session Authentication</span>
+                          <span className="text-emerald-300 font-medium">
+                            Active HttpOnly Session
+                          </span>
+                        </li>
+                      </ul>
+                      <div className="pt-3 border-t border-white/10 flex flex-wrap gap-2.5">
+                        <button
+                          type="button"
+                          onClick={handleLogout}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/25 hover:border-accent rounded-lg cursor-pointer"
+                        >
+                          <Lock className="w-3.5 h-3.5 text-accent" />
+                          <span>Sign Out Portal</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleFullSignOut}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#B5AFA2] hover:text-[var(--text-page)] bg-[#121212] border border-white/10 rounded-lg cursor-pointer"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          <span>Full Google Sign Out</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="luxury-surface rounded-2xl p-6 space-y-4">
+                      <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                        SEO &amp; Delivery Checklist
+                      </h2>
+                      <ul className="space-y-2.5 text-sm text-[#D5CFC2]">
+                        <li className="flex items-center justify-between">
+                          <span>Canonical Domain</span>
+                          <span className="font-mono text-xs text-accent">
+                            hfzfarhangdr.vercel.app
+                          </span>
+                        </li>
+                        <li className="flex items-center justify-between">
+                          <span>Outbound Mail Service</span>
+                          <span className="font-mono text-xs text-accent">
+                            {emailConfigured ? 'Configured' : 'Set RESEND_API_KEY'}
+                          </span>
+                        </li>
+                        <li className="flex items-center justify-between">
+                          <span>Sitemap XML</span>
+                          <a
+                            href="/sitemap.xml"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                          >
+                            <span>/sitemap.xml</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </li>
+                        <li className="flex items-center justify-between">
+                          <span>Robots Policy</span>
+                          <a
+                            href="/robots.txt"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                          >
+                            <span>/robots.txt</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
                 </div>
 
-                <div className="luxury-surface rounded-2xl p-6 space-y-4">
-                  <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
-                    SEO &amp; Delivery Checklist
-                  </h2>
-                  <ul className="space-y-2.5 text-sm text-[#D5CFC2]">
-                    <li className="flex items-center justify-between">
-                      <span>Canonical Domain</span>
-                      <span className="font-mono text-xs text-accent">hfzfarhangdr.vercel.app</span>
-                    </li>
-                    <li className="flex items-center justify-between">
-                      <span>Outbound Mail Service</span>
-                      <span className="font-mono text-xs text-accent">
-                        {emailConfigured ? 'Configured' : 'Set RESEND_API_KEY'}
+                {/* Quick Access Shortcut Customizer */}
+                <div className="luxury-surface rounded-2xl p-6 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <Keyboard className="w-5 h-5 text-accent" />
+                      <div>
+                        <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                          Quick Access Shortcut
+                        </h2>
+                        <p className="text-xs text-[#B5AFA2]">
+                          Choose the key combination that opens or exits your Admin Portal from
+                          anywhere on the site.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="font-mono text-xs px-3 py-1.5 rounded-lg bg-[#080808] border border-accent/40 text-accent">
+                      Active: {formatAdminShortcut(currentSite.adminShortcut)}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
+                    <div className="md:col-span-5 space-y-1.5">
+                      <span className="block text-xs text-[#D5CFC2]">Record From Keyboard</span>
+                      <button
+                        type="button"
+                        data-shortcut-recorder="true"
+                        onClick={() => {
+                          setRecordingShortcut(true);
+                          setShortcutFeedback(
+                            'Press your key combination now (e.g. Ctrl + Shift + K)...',
+                          );
+                        }}
+                        onBlur={() => setRecordingShortcut(false)}
+                        onKeyDown={handleShortcutRecorderKeyDown}
+                        className={`w-full px-4 py-2.5 text-xs font-mono rounded-lg border text-left transition-colors cursor-pointer ${
+                          recordingShortcut
+                            ? 'bg-accent/15 border-accent text-[var(--text-page)] ring-2 ring-accent/50'
+                            : 'bg-[#080808] border-white/15 hover:border-accent/60 text-zinc-300'
+                        }`}
+                      >
+                        {recordingShortcut
+                          ? 'Listening... press Ctrl/Alt + Key (Esc to cancel)'
+                          : `Click here & press keys (${formatAdminShortcut(draftShortcut)})`}
+                      </button>
+                    </div>
+
+                    <div className="md:col-span-4 space-y-1.5">
+                      <span className="block text-xs text-[#D5CFC2]">Modifiers</span>
+                      <div className="flex flex-wrap gap-2">
+                        {(
+                          [
+                            {id: 'ctrl', label: 'Ctrl / Cmd'},
+                            {id: 'shift', label: 'Shift'},
+                            {id: 'alt', label: 'Alt'},
+                          ] as const
+                        ).map((mod) => {
+                          const active = draftShortcut[mod.id];
+                          return (
+                            <button
+                              key={mod.id}
+                              type="button"
+                              onClick={() => {
+                                setDraftShortcut((prev) => {
+                                  const next = {...prev, [mod.id]: !prev[mod.id]};
+                                  if (!next.ctrl && !next.alt) {
+                                    return prev;
+                                  }
+                                  return next;
+                                });
+                              }}
+                              className={`px-3 py-2 text-xs font-mono rounded-lg border transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-accent text-[#080808] border-accent font-semibold'
+                                  : 'bg-[#080808] text-zinc-400 border-white/15 hover:border-white/30'
+                              }`}
+                            >
+                              {mod.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="md:col-span-3 space-y-1.5">
+                      <label htmlFor="portal-shortcut-key" className="block text-xs text-[#D5CFC2]">
+                        Key (A–Z / 0–9)
+                      </label>
+                      <input
+                        id="portal-shortcut-key"
+                        type="text"
+                        maxLength={1}
+                        value={draftShortcut.key}
+                        onChange={(e) => {
+                          const ch = e.target.value.trim().toUpperCase();
+                          if (!ch || /^[A-Z0-9]$/.test(ch)) {
+                            setDraftShortcut((prev) => ({
+                              ...prev,
+                              key: ch || prev.key,
+                            }));
+                          }
+                        }}
+                        className="w-full px-3 py-2 text-sm font-mono uppercase text-center bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                      />
+                    </div>
+                  </div>
+
+                  {shortcutFeedback && <p className="text-xs text-accent">{shortcutFeedback}</p>}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+                    <span className="font-mono text-xs text-zinc-400">
+                      New shortcut preview:{' '}
+                      <span className="text-[var(--text-page)] font-semibold">
+                        {formatAdminShortcut(draftShortcut)}
                       </span>
-                    </li>
-                    <li className="flex items-center justify-between">
-                      <span>Sitemap XML</span>
-                      <a
-                        href="/sitemap.xml"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleSaveShortcut(DEFAULT_ADMIN_SHORTCUT)}
+                        disabled={saving}
+                        className="px-3.5 py-2 text-xs font-medium text-[#B5AFA2] hover:text-[var(--text-page)] bg-[#121212] border border-white/10 rounded-lg cursor-pointer"
                       >
-                        <span>/sitemap.xml</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </li>
-                    <li className="flex items-center justify-between">
-                      <span>Robots Policy</span>
-                      <a
-                        href="/robots.txt"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                        Reset Default
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSaveShortcut(draftShortcut)}
+                        disabled={saving}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer disabled:opacity-60"
                       >
-                        <span>/robots.txt</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </li>
-                  </ul>
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{saving ? 'Saving...' : 'Save Quick Access'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Website Data Backup & Import */}
+                <div className="luxury-surface rounded-2xl p-6 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <Database className="w-5 h-5 text-accent" />
+                      <div>
+                        <h2 className="font-display text-xl font-semibold text-[var(--text-page)]">
+                          Website Data Backup &amp; Restore
+                        </h2>
+                        <p className="text-xs text-[#B5AFA2]">
+                          Export a complete JSON backup of your website content, links, users, and
+                          analytics or restore configuration from JSON.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportWebsiteData()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg gold-button cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download JSON Backup</span>
+                    </button>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label
+                      htmlFor="portal-data-import"
+                      className="block text-xs font-medium text-[#D5CFC2]"
+                    >
+                      Import Website Configuration JSON
+                    </label>
+                    <textarea
+                      id="portal-data-import"
+                      rows={4}
+                      value={dataImportText}
+                      onChange={(e) => setDataImportText(e.target.value)}
+                      placeholder="Paste exported JSON backup here to restore site settings and content..."
+                      className="w-full px-3.5 py-2.5 text-xs font-mono bg-[#080808] border border-white/15 rounded-lg text-[var(--text-page)] focus:outline-none focus:ring-2 focus:ring-accent"
+                    />
+                  </div>
+
+                  {dataFeedback && (
+                    <div
+                      className={`p-3 rounded-lg border text-xs ${
+                        dataIsError
+                          ? 'bg-red-500/10 border-red-400/35 text-red-300'
+                          : 'bg-emerald-500/10 border-emerald-400/35 text-emerald-300'
+                      }`}
+                    >
+                      {dataFeedback}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={!dataImportText.trim()}
+                      onClick={() => void handleImportWebsiteData()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-[var(--text-page)] bg-[#121212] border border-accent/30 hover:border-accent rounded-lg cursor-pointer disabled:opacity-40"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Import &amp; Publish JSON</span>
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </main>
       </div>
     </div>

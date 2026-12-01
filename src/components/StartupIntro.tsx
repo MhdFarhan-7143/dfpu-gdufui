@@ -1,10 +1,16 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {ArrowRight, Sparkles} from 'lucide-react';
 import {motion, useReducedMotion} from 'motion/react';
-import {SITE_INFO, getLiveThemeId, getLiveThemeRgb, type SiteThemeId} from '../data/siteContent';
+import {
+  SITE_INFO,
+  SITE_THEMES,
+  getLiveThemeId,
+  type SiteThemeId,
+} from '../data/siteContent';
 
 interface StartupIntroProps {
   publicName?: string;
+  themeId?: SiteThemeId;
   onComplete: () => void;
 }
 
@@ -25,21 +31,28 @@ interface IntroStar {
 
 const AUTO_EXIT_MS = 5200;
 
-export function StartupIntro({publicName, onComplete}: StartupIntroProps) {
+export function StartupIntro({
+  publicName,
+  themeId: propThemeId,
+  onComplete,
+}: StartupIntroProps) {
   const prefersReducedMotion = Boolean(useReducedMotion());
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [themeId, setThemeId] = useState<SiteThemeId>(() => getLiveThemeId());
+  const [liveThemeId, setLiveThemeId] = useState<SiteThemeId>(() => propThemeId ?? getLiveThemeId());
+  const themeId = propThemeId ?? liveThemeId;
+  const themeIdRef = useRef<SiteThemeId>(themeId);
+  themeIdRef.current = themeId;
   const [exiting, setExiting] = useState(false);
   const exitingRef = useRef(false);
   const completedRef = useRef(false);
   const pointerOffsetRef = useRef({x: 0, y: 0});
 
   useEffect(() => {
-    const syncTheme = () => setThemeId(getLiveThemeId());
+    const syncTheme = () => setLiveThemeId(propThemeId ?? getLiveThemeId());
     syncTheme();
     window.addEventListener('site-theme-change', syncTheme);
     return () => window.removeEventListener('site-theme-change', syncTheme);
-  }, []);
+  }, [propThemeId]);
 
   const finishIntro = useCallback(() => {
     if (completedRef.current) return;
@@ -123,8 +136,8 @@ export function StartupIntro({publicName, onComplete}: StartupIntroProps) {
     let rafId = 0;
 
     const render = (now: number) => {
-      const activeTheme = getLiveThemeId();
-      const {accentRgb, accentLightRgb} = getLiveThemeRgb();
+      const activeTheme = themeIdRef.current || getLiveThemeId();
+      const {accentRgb, accentLightRgb} = SITE_THEMES[activeTheme] || SITE_THEMES['gold-obsidian'];
       const elapsed = now - startTime;
       const convergeProgress = Math.min(1, elapsed / 1700);
       const easedConverge = 1 - Math.pow(1 - convergeProgress, 3);

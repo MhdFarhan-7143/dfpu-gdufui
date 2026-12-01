@@ -1,31 +1,60 @@
-import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
-import type {Express, NextFunction, Request, Response} from 'express';
-import {initializeApp, getApps, getApp} from 'firebase-admin/app';
-import {getAuth} from 'firebase-admin/auth';
+import type {Express, NextFunction, Request, RequestHandler, Response} from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import firebaseConfig from '../firebase-applet-config.json' with {type: 'json'};
+import {fileURLToPath} from 'url';
 
-const IS_VERCEL = Boolean(process.env.VERCEL);
+const IS_VERCEL = Boolean(
+  process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME,
+);
 const ADMIN_OWNER_EMAIL = 'farhanworkonly282@gmail.com';
 const DEFAULT_RECIPIENT_EMAILS = ['farhanart282@gmail.com', 'farhanworkonly282@gmail.com'];
 const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 
-const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
-const FIRESTORE_DB_ID = firebaseConfig.firestoreDatabaseId || '(default)';
+interface FirebaseAppletConfig {
+  projectId?: string;
+  firestoreDatabaseId?: string;
+}
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfig {
+  const candidates: string[] = [path.resolve(process.cwd(), 'firebase-applet-config.json')];
+  try {
+    const currentFile =
+      typeof import.meta !== 'undefined' && typeof import.meta.url === 'string'
+        ? fileURLToPath(import.meta.url)
+        : '';
+    if (currentFile) {
+      candidates.push(path.resolve(path.dirname(currentFile), '..', 'firebase-applet-config.json'));
+    }
+  } catch {
+    // Ignore non-URL module contexts
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return JSON.parse(fs.readFileSync(candidate, 'utf8')) as FirebaseAppletConfig;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return {};
+}
+
+const loadedFirebaseConfig = loadFirebaseAppletConfig();
+const FIREBASE_PROJECT_ID =
+  process.env.FIREBASE_PROJECT_ID?.trim() ||
+  loadedFirebaseConfig.projectId ||
+  'gen-lang-client-0101644706';
+const FIRESTORE_DB_ID =
+  process.env.FIRESTORE_DATABASE_ID?.trim() ||
+  loadedFirebaseConfig.firestoreDatabaseId ||
+  'ai-studio-farhanpersonalwe-cd070979-f69b-44ec-b56a-9e54136865a3';
 const FIRESTORE_DOC_ROOT = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DB_ID}/documents`;
 const FIRESTORE_DB_PREFIX = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DB_ID}/documents`;
-
-const adminFirebaseApp =
-  getApps().length > 0
-    ? getApp()
-    : initializeApp({
-        projectId: FIREBASE_PROJECT_ID,
-      });
-const adminAuth = getAuth(adminFirebaseApp);
 
 const SESSION_COOKIE_NAME = 'admin_session';
 const runtimeSessionSecret = crypto.randomBytes(32).toString('hex');
@@ -390,30 +419,130 @@ async function firestoreDelete(docPath: string, idToken: string): Promise<void> 
   }
 }
 
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedFirebaseCerts: {certs: Record<string, string>; expiresAt: number} | null = null;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedFirebaseCerts && now < cachedFirebaseCerts.expiresAt) {
+    return cachedFirebaseCerts.certs;
+  }
+  const res = await fetch(GOOGLE_CERTS_URL, {
+    method: 'GET',
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) {
+    if (cachedFirebaseCerts) return cachedFirebaseCerts.certs;
+    throw new Error(`Failed to fetch Firebase public keys (${res.status})`);
+  }
+  const certs = (await res.json()) as Record<string, string>;
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+  cachedFirebaseCerts = {
+    certs,
+    expiresAt: now + maxAgeSec * 1000,
+  };
+  return certs;
+}
+
 async function verifyAdminIdToken(
   rawToken: unknown,
 ): Promise<{uid: string; email: string; authTime: number} | null> {
   if (typeof rawToken !== 'string' || !rawToken.trim()) return null;
+  const token = rawToken.trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
   try {
-    const decoded = await adminAuth.verifyIdToken(rawToken.trim());
-    if (!decoded.email_verified || !decoded.email) return null;
-    if (decoded.email.toLowerCase() !== ADMIN_OWNER_EMAIL) return null;
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+      return null;
+    }
+
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      auth_time?: number;
+      email?: string;
+      email_verified?: boolean;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== FIREBASE_PROJECT_ID ||
+      payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
+      typeof payload.sub !== 'string' ||
+      !payload.sub ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300
+    ) {
+      return null;
+    }
+
+    if (!payload.email_verified || typeof payload.email !== 'string') {
+      return null;
+    }
+    if (payload.email.toLowerCase() !== ADMIN_OWNER_EMAIL) {
+      return null;
+    }
+
+    const certs = await getFirebasePublicCerts();
+    const pem = certs[header.kid];
+    if (!pem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const signatureValid = verifier.verify(pem, Buffer.from(parts[2], 'base64url'));
+    if (!signatureValid) return null;
+
     return {
-      uid: decoded.uid,
-      email: decoded.email.toLowerCase(),
-      authTime: typeof decoded.auth_time === 'number' ? decoded.auth_time : 0,
+      uid: payload.sub,
+      email: payload.email.toLowerCase(),
+      authTime: typeof payload.auth_time === 'number' ? payload.auth_time : 0,
     };
   } catch {
     return null;
   }
 }
 
+function resolveWritableDataDir(preferredDir: string): string {
+  const fallbackDir = path.join(os.tmpdir(), 'farhan-portal-data');
+  try {
+    if (!fs.existsSync(preferredDir)) {
+      fs.mkdirSync(preferredDir, {recursive: true});
+    }
+    fs.accessSync(preferredDir, fs.constants.W_OK);
+    return preferredDir;
+  } catch {
+    try {
+      if (!fs.existsSync(fallbackDir)) {
+        fs.mkdirSync(fallbackDir, {recursive: true});
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+    return fallbackDir;
+  }
+}
+
 function resolveStoragePaths(explicitDataDir?: string) {
-  const dataDir = explicitDataDir
+  const preferredDir = explicitDataDir
     ? path.resolve(explicitDataDir)
     : IS_VERCEL
       ? path.join(os.tmpdir(), 'farhan-portal-data')
       : path.resolve(process.cwd(), '.data');
+  const dataDir = resolveWritableDataDir(preferredDir);
 
   const resolveFile = (fileName: string): string => {
     const resolved = path.resolve(dataDir, fileName);
@@ -440,6 +569,15 @@ function ensureDir(dirPath: string): void {
   }
 }
 
+function safeEnsureDir(dirPath: string): boolean {
+  try {
+    ensureDir(dirPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readJsonFile<T>(filePath: string, fallback: T): T {
   try {
     if (!fs.existsSync(filePath)) return fallback;
@@ -455,6 +593,15 @@ function writeJsonFile(dataDir: string, filePath: string, data: unknown): void {
   const tempPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tempPath, filePath);
+}
+
+function safeWriteJsonFile(dataDir: string, filePath: string, data: unknown): boolean {
+  try {
+    writeJsonFile(dataDir, filePath, data);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isRateLimited(
@@ -746,7 +893,7 @@ function getManagedUsers(usersFile: string, dataDir: string): ManagedUserRecord[
       updatedAt: now,
     },
   ];
-  writeJsonFile(dataDir, usersFile, initial);
+  safeWriteJsonFile(dataDir, usersFile, initial);
   return initial;
 }
 
@@ -892,12 +1039,18 @@ function extractAdminVault(doc: Record<string, unknown> | null): AdminVaultRecor
   return null;
 }
 
+const asyncHandler =
+  (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void): RequestHandler =>
+  (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+
 export function createApiApp(options: {dataDir?: string} = {}): Express {
   const paths = resolveStoragePaths(options.dataDir);
   const app = express();
   app.set('trust proxy', true);
 
-  const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  const requireAdmin: RequestHandler = asyncHandler(async (req, res, next) => {
     const extracted = extractSessionToken(req);
     if (!extracted) {
       res.status(401).json({error: 'Admin authentication required.'});
@@ -958,7 +1111,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
 
     (req as Request & {adminClaims?: VerifiedSessionClaims}).adminClaims = claims;
     next();
-  };
+  });
 
   // Handle pre-parsed serverless bodies (e.g. Vercel Node adapters) before express.json()
   app.use((req, _res, next) => {
@@ -1027,8 +1180,28 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
 
   app.use(express.json({limit: '64kb'}));
 
+  app.get(
+    '/api/health',
+    asyncHandler(async (_req, res) => {
+      let firestoreReachable = false;
+      try {
+        await firestoreGet('public_meta/admin_status');
+        firestoreReachable = true;
+      } catch {
+        firestoreReachable = false;
+      }
+      res.json({
+        ok: true,
+        envConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+        firestoreConfigured: Boolean(FIREBASE_PROJECT_ID && FIRESTORE_DB_ID),
+        firestoreReachable,
+        vercelRuntime: IS_VERCEL,
+      });
+    }),
+  );
+
   // Public site overrides: read persistent Firestore site_config/main first, fallback to local file
-  app.get('/api/site-data', async (_req, res) => {
+  app.get('/api/site-data', asyncHandler(async (_req, res) => {
     try {
       const remote = await firestoreGet('site_config/main');
       if (remote.exists && remote.data) {
@@ -1047,7 +1220,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
 
     const stored = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
     res.json(toPublicSiteData(stored));
-  });
+  }));
 
   // Verify visitor unlock passcode when Website Lock is enabled with a passcode
   app.post('/api/site-unlock', (req, res) => {
@@ -1107,7 +1280,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
   });
 
   // On-demand world language translation (rate-limited & disk-cached)
-  app.post('/api/translate', async (req, res) => {
+  app.post('/api/translate', asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(translateRateBuckets, clientIp, 20, 10 * 60 * 1000)) {
       res
@@ -1207,13 +1380,13 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       return;
     }
 
-    ensureDir(cacheDir);
-    writeJsonFile(cacheDir, cacheFile, translated);
+    safeEnsureDir(cacheDir);
+    safeWriteJsonFile(cacheDir, cacheFile, translated);
     res.json({ok: true, cached: false, translated});
-  });
+  }));
 
   // Persistent Admin Setup & Auth Status (source of truth: Firestore public_meta/admin_status + ADMIN_PASSCODE env)
-  app.get('/api/admin/status', async (req, res) => {
+  app.get('/api/admin/status', asyncHandler(async (req, res) => {
     const envPasscode = process.env.ADMIN_PASSCODE?.trim() || '';
     const emailConfigured = Boolean(
       process.env.RESEND_API_KEY?.trim() || process.env.FORMSPREE_ENDPOINT?.trim(),
@@ -1288,10 +1461,10 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       emailConfigured,
       vercelEphemeral: false,
     });
-  });
+  }));
 
   // One-time initial Admin setup (persists passcode hash + setupComplete=true in Firestore permanently)
-  app.post('/api/admin/bootstrap', async (req, res) => {
+  app.post('/api/admin/bootstrap', asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(authRateBuckets, clientIp, 10, 10 * 60 * 1000)) {
       res.status(429).json({error: 'Too many attempts. Please wait a few minutes.'});
@@ -1373,10 +1546,10 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
     const token = createSessionToken(paths.authFile, 1, adminUser.uid, hash);
     setSessionCookie(req, res, token);
     res.json({token, tokenVersion: 1, authenticated: true});
-  });
+  }));
 
   // Admin Login (verifies Admin Password securely on the backend and issues HttpOnly session cookie)
-  app.post('/api/admin/login', async (req, res) => {
+  app.post('/api/admin/login', asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(authRateBuckets, clientIp, 10, 10 * 60 * 1000)) {
       res.status(429).json({error: 'Too many sign-in attempts. Please wait a few minutes.'});
@@ -1492,10 +1665,10 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
     res.status(503).json({
       error: 'Admin password is not configured on the server yet. Set ADMIN_PASSCODE in server environment variables.',
     });
-  });
+  }));
 
   // Change Admin Password (authenticated, rate-limited, verifies current password on server, min 8 chars, rotates tokenVersion & invalidates old sessions)
-  app.post('/api/admin/change-passcode', requireAdmin, async (req, res) => {
+  app.post('/api/admin/change-passcode', requireAdmin, asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(authRateBuckets, clientIp, 10, 10 * 60 * 1000)) {
       res.status(429).json({error: 'Too many password change attempts. Please wait a few minutes.'});
@@ -1627,7 +1800,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
     }
 
     const nowIso = new Date().toISOString();
-    writeJsonFile(paths.dataDir, paths.authFile, {
+    safeWriteJsonFile(paths.dataDir, paths.authFile, {
       salt,
       hash,
       tokenVersion: nextVersion,
@@ -1671,10 +1844,10 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
           ? 'Password updated for active runtime. Update ADMIN_PASSCODE in Vercel Environment Variables to make it permanent across cold serverless deployments.'
           : 'Password updated securely with scrypt hashing. Previous sessions were invalidated and your current session remains active.',
     });
-  });
+  }));
 
   // Secure Account Recovery (requires fresh Google re-authentication within the last 3 minutes)
-  app.post('/api/admin/recover-passcode', async (req, res) => {
+  app.post('/api/admin/recover-passcode', asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(authRateBuckets, clientIp, 5, 15 * 60 * 1000)) {
       res.status(429).json({error: 'Too many recovery attempts. Please wait 15 minutes.'});
@@ -1771,7 +1944,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       console.error('Recovery error:', err);
       res.status(500).json({error: 'Could not reset password in persistent database.'});
     }
-  });
+  }));
 
   app.post('/api/admin/logout', (req, res) => {
     const extracted = extractSessionToken(req);
@@ -1795,7 +1968,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
   });
 
   // Save site videos, theme, links, contact Gmail, & copy (Admin only — persisted in Firestore + local cache)
-  app.put('/api/admin/site-data', requireAdmin, async (req, res) => {
+  app.put('/api/admin/site-data', requireAdmin, asyncHandler(async (req, res) => {
     const body = req.body as Record<string, unknown> | undefined;
     const headerIdToken =
       typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
@@ -2072,7 +2245,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       updated.adminShortcut = {ctrl, shift, alt, key: rawKey};
     }
 
-    writeJsonFile(paths.dataDir, paths.siteFile, updated);
+    safeWriteJsonFile(paths.dataDir, paths.siteFile, updated);
 
     const publicPayload = toPublicSiteData(updated);
     if (headerIdToken) {
@@ -2118,12 +2291,16 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
     });
 
     res.json(publicPayload);
-  });
+  }));
 
   // Reset website content overrides only (Admin only; NEVER resets admin account or setupComplete!)
-  app.delete('/api/admin/site-data', requireAdmin, async (req, res) => {
-    if (fs.existsSync(paths.siteFile)) {
-      fs.unlinkSync(paths.siteFile);
+  app.delete('/api/admin/site-data', requireAdmin, asyncHandler(async (req, res) => {
+    try {
+      if (fs.existsSync(paths.siteFile)) {
+        fs.unlinkSync(paths.siteFile);
+      }
+    } catch {
+      // Ignore if ephemeral/missing
     }
     const headerIdToken =
       typeof req.headers['x-firebase-token'] === 'string' ? req.headers['x-firebase-token'].trim() : '';
@@ -2140,7 +2317,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       detail: 'Restored default portfolio configuration',
     });
     res.json({ok: true});
-  });
+  }));
 
   // Read submitted contact inquiries (Admin only)
   app.get('/api/admin/inquiries', requireAdmin, (_req, res) => {
@@ -2332,7 +2509,11 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
 
   // --- Uploaded Media Library Management ---
   app.get('/api/admin/media', requireAdmin, (_req, res) => {
-    ensureDir(paths.uploadsDir);
+    const dirReady = safeEnsureDir(paths.uploadsDir);
+    if (!dirReady) {
+      res.json({files: []});
+      return;
+    }
     const storedSite = readJsonFile<StoredSiteOverrides>(paths.siteFile, {});
     const files = fs
       .readdirSync(paths.uploadsDir)
@@ -2489,7 +2670,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
   });
 
   // Contact form submission (sends email if configured + saves inquiry to Firestore & local store)
-  app.post('/api/contact', async (req, res) => {
+  app.post('/api/contact', asyncHandler(async (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(contactRateBuckets, clientIp, 5, 10 * 60 * 1000)) {
       res.status(429).json({
@@ -2606,7 +2787,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       emailDelivered,
       read: false,
     });
-    writeJsonFile(paths.dataDir, paths.inquiriesFile, inquiries.slice(0, 100));
+    safeWriteJsonFile(paths.dataDir, paths.inquiriesFile, inquiries.slice(0, 100));
 
     // Persist inquiry in Firestore (rules validate fields, read==false, createdAt==request.time)
     try {
@@ -2653,7 +2834,7 @@ export function createApiApp(options: {dataDir?: string} = {}): Express {
       error:
         'Saved to Admin Portal inbox, but outbound email service returned an error. You may also send via your email app below.',
     });
-  });
+  }));
 
   // Ensure unknown /api/* routes and /api errors always return JSON instead of HTML
   app.use('/api', (_req, res) => {
@@ -2711,7 +2892,9 @@ function normalizeVercelRequestUrl(req: Request): void {
       parsed.searchParams.delete('__route');
       const cleanedPath = routeParam.replace(/^\/+/, '');
       const qs = parsed.searchParams.toString();
-      req.url = `/api/${cleanedPath}${qs ? `?${qs}` : ''}`;
+      const nextUrl = `/api/${cleanedPath}${qs ? `?${qs}` : ''}`;
+      req.url = nextUrl;
+      (req as Request & {originalUrl?: string}).originalUrl = nextUrl;
       return;
     }
 
@@ -2722,6 +2905,7 @@ function normalizeVercelRequestUrl(req: Request): void {
         (req.headers['x-matched-path'] as string | undefined);
       if (forwarded && forwarded.startsWith('/api/') && !forwarded.startsWith('/api/index')) {
         req.url = forwarded;
+        (req as Request & {originalUrl?: string}).originalUrl = forwarded;
       }
     }
   } catch {

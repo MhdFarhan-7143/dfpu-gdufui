@@ -135,6 +135,9 @@
         "videoSlots": {
           "type": "array"
         },
+        "calligraphyWorks": {
+          "type": "array"
+        },
         "customLinks": {
           "type": "array"
         },

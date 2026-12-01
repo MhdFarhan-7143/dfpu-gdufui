@@ -94,6 +94,7 @@ service cloud.firestore {
           'instagramUrl',
           'instagramHandle',
           'videoSlots',
+          'calligraphyWorks',
           'customLinks',
           'siteLock',
           'features',
@@ -123,6 +124,7 @@ service cloud.firestore {
         && (!('instagramUrl' in data) || (data.instagramUrl is string && data.instagramUrl.size() <= 320))
         && (!('instagramHandle' in data) || (data.instagramHandle is string && data.instagramHandle.size() <= 80))
         && (!('videoSlots' in data) || (data.videoSlots is list && data.videoSlots.size() <= 24 && (data.videoSlots.size() == 0 || data.videoSlots[0] is map)))
+        && (!('calligraphyWorks' in data) || (data.calligraphyWorks is list && data.calligraphyWorks.size() <= 24 && (data.calligraphyWorks.size() == 0 || data.calligraphyWorks[0] is map)))
         && (!('customLinks' in data) || (data.customLinks is list && data.customLinks.size() <= 16 && (data.customLinks.size() == 0 || data.customLinks[0] is map)))
         && (!('siteLock' in data) || data.siteLock is map)
         && (!('features' in data) || data.features is map)

@@ -492,6 +492,7 @@ export function AdminPortal({
   const [dataFeedback, setDataFeedback] = useState('');
   const [dataIsError, setDataIsError] = useState(false);
   const [cloudVerifyFeedback, setCloudVerifyFeedback] = useState('');
+  const [workspaceError, setWorkspaceError] = useState('');
 
   useEffect(() => {
     setDraftVideos(currentSite.videoSlots);
@@ -581,30 +582,47 @@ export function AdminPortal({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setStatusLoading(true);
     setStatusError('');
 
-    (async () => {
-      try {
-        const headers: Record<string, string> = {
-          'X-Requested-With': 'XMLHttpRequest',
-        };
-        if (token) headers.Authorization = `Bearer ${token}`;
-        if (firebaseUser && isVerifiedOwnerUser(firebaseUser)) {
-          const idToken = await firebaseUser.getIdToken().catch(() => '');
-          if (idToken) headers['X-Firebase-Token'] = idToken;
-        }
+    const fetchStatusOnce = async () => {
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      if (firebaseUser && isVerifiedOwnerUser(firebaseUser)) {
+        const idToken = await firebaseUser.getIdToken().catch(() => '');
+        if (idToken) headers['X-Firebase-Token'] = idToken;
+      }
 
+      const timeoutId = window.setTimeout(() => controller.abort(), 12000);
+      try {
         const res = await fetch('/api/admin/status', {
           credentials: 'include',
           headers,
           cache: 'no-store',
+          signal: controller.signal,
         });
         const {data} = await safeReadJson<{
           authenticated?: boolean;
           emailConfigured?: boolean;
           error?: string;
         }>(res);
+        return {res, data};
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    };
+
+    (async () => {
+      try {
+        let result = await fetchStatusOnce();
+        if (!result.res.ok && result.res.status >= 500 && !cancelled) {
+          await new Promise((r) => window.setTimeout(r, 450));
+          result = await fetchStatusOnce();
+        }
+        const {res, data} = result;
         if (!res.ok || !data) {
           throw new Error(data?.error || `Server returned HTTP ${res.status}`);
         }
@@ -619,9 +637,11 @@ export function AdminPortal({
       } catch (err: unknown) {
         if (!cancelled) {
           const msg =
-            err instanceof Error && err.message
-              ? err.message
-              : 'Unable to reach server admin status.';
+            err instanceof DOMException && err.name === 'AbortError'
+              ? 'Admin server request timed out. Please retry.'
+              : err instanceof Error && err.message
+                ? err.message
+                : 'Unable to reach server admin status.';
           setStatusError(msg);
         }
       } finally {
@@ -631,41 +651,66 @@ export function AdminPortal({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [statusRetryCount, firebaseUser]);
 
   const refreshAdminWorkspace = async () => {
     if (!sessionActive) return;
+    setWorkspaceError('');
     setInquiriesLoading(true);
     setUsersLoading(true);
     setMediaLoading(true);
     setAnalyticsLoading(true);
 
+    let unauthorizedDetected = false;
+    const failedEndpoints: string[] = [];
+
+    const readProtected = async <T,>(
+      url: string,
+      label: string,
+    ): Promise<T | null> => {
+      try {
+        const res = await adminFetch(url);
+        if (res.status === 401) {
+          unauthorizedDetected = true;
+          return null;
+        }
+        const {data} = await safeReadJson<T & {error?: string}>(res);
+        if (!res.ok || !data) {
+          failedEndpoints.push(`${label} (HTTP ${res.status})`);
+          return null;
+        }
+        return data;
+      } catch {
+        failedEndpoints.push(label);
+        return null;
+      }
+    };
+
     try {
       const [inqApiRes, inqFsRes, usersRes, mediaRes, analyticsRes] = await Promise.allSettled([
-        adminFetch('/api/admin/inquiries').then(async (res) => {
-          if (!res.ok) return [] as InquiryRecord[];
-          const d = (await res.json()) as {inquiries?: InquiryRecord[]};
-          return Array.isArray(d.inquiries) ? d.inquiries : [];
-        }),
+        readProtected<{inquiries?: InquiryRecord[]}>('/api/admin/inquiries', 'Inquiries').then(
+          (d) => (Array.isArray(d?.inquiries) ? d.inquiries : []),
+        ),
         firebaseUser && isVerifiedOwnerUser(firebaseUser)
           ? fetchInquiriesFromFirestore()
           : Promise.resolve([] as InquiryRecord[]),
-        adminFetch('/api/admin/users').then(async (res) => {
-          if (!res.ok) return null;
-          const d = (await res.json()) as {users?: ManagedUserRecord[]};
-          return Array.isArray(d.users) ? d.users : [];
-        }),
-        adminFetch('/api/admin/media').then(async (res) => {
-          if (!res.ok) return null;
-          const d = (await res.json()) as {files?: MediaFileRecord[]};
-          return Array.isArray(d.files) ? d.files : [];
-        }),
-        adminFetch('/api/admin/analytics').then(async (res) => {
-          if (!res.ok) return null;
-          return (await res.json()) as AnalyticsSummary;
-        }),
+        readProtected<{users?: ManagedUserRecord[]}>('/api/admin/users', 'Users').then((d) =>
+          d ? (Array.isArray(d.users) ? d.users : []) : null,
+        ),
+        readProtected<{files?: MediaFileRecord[]}>('/api/admin/media', 'Media').then((d) =>
+          d ? (Array.isArray(d.files) ? d.files : []) : null,
+        ),
+        readProtected<AnalyticsSummary>('/api/admin/analytics', 'Analytics'),
       ]);
+
+      if (unauthorizedDetected) {
+        setToken(null);
+        setSessionActive(false);
+        setAuthError('Your admin session expired. Please sign in again.');
+        return;
+      }
 
       const mergedMap = new Map<string, InquiryRecord>();
       if (inqApiRes.status === 'fulfilled') {
@@ -687,6 +732,11 @@ export function AdminPortal({
       }
       if (analyticsRes.status === 'fulfilled' && analyticsRes.value) {
         setAnalyticsData(analyticsRes.value);
+      }
+      if (failedEndpoints.length > 0) {
+        setWorkspaceError(
+          `Some admin data could not be loaded: ${failedEndpoints.join(', ')}.`,
+        );
       }
     } finally {
       setInquiriesLoading(false);
@@ -920,16 +970,20 @@ export function AdminPortal({
         },
       });
 
-      const responseData = (await res.json().catch(() => ({}))) as Partial<SiteOverrides> & {
-        error?: string;
-      };
+      const {data: parsedResponse} = await safeReadJson<
+        Partial<SiteOverrides> & {error?: string}
+      >(res);
+      const responseData = parsedResponse || {};
       if (res.status === 401) {
         setToken(null);
         setSessionActive(false);
         return;
       }
       if (!res.ok) {
-        showFeedback(responseData.error || 'Could not save changes. Please sign in again.', true);
+        showFeedback(
+          responseData.error || `Could not save changes (HTTP ${res.status}).`,
+          true,
+        );
         return;
       }
 
@@ -1017,9 +1071,9 @@ export function AdminPortal({
           includeJson: true,
           body: {dataUrl},
         });
-        const uploadData = (await uploadRes.json()) as {url?: string; error?: string};
-        if (!uploadRes.ok || !uploadData.url) {
-          setImageFeedback(uploadData.error || 'Upload failed.');
+        const {data: uploadData} = await safeReadJson<{url?: string; error?: string}>(uploadRes);
+        if (!uploadRes.ok || !uploadData?.url) {
+          setImageFeedback(uploadData?.error || `Upload failed (HTTP ${uploadRes.status}).`);
           return;
         }
 
@@ -1117,9 +1171,9 @@ export function AdminPortal({
         includeJson: true,
         body: {adminShortcut: normalized},
       });
-      const data = (await res.json()) as {error?: string};
+      const {data} = await safeReadJson<{error?: string}>(res);
       if (!res.ok) {
-        setShortcutFeedback(data.error || 'Could not update shortcut.');
+        setShortcutFeedback(data?.error || `Could not update shortcut (HTTP ${res.status}).`);
         return;
       }
       setDraftShortcut(normalized);
@@ -1934,6 +1988,22 @@ export function AdminPortal({
 
         {/* Main Workspace */}
         <main className="lg:col-span-9 space-y-8">
+          {workspaceError && (
+            <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-400/35 text-xs text-red-300 flex items-center justify-between gap-3">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{workspaceError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void refreshAdminWorkspace()}
+                className="px-3 py-1 rounded-md bg-red-500/20 hover:bg-red-500/30 text-red-200 font-medium shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {/* OVERVIEW TAB */}
           {activeTab === 'overview' && (
             <div className="space-y-8">
